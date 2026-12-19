@@ -3,14 +3,19 @@ use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
+
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
@@ -69,10 +74,7 @@ pub struct SmartActivityLedger {
 
 impl SmartActivityLedger {
     pub fn default_state_path() -> PathBuf {
-        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-        PathBuf::from(local_app)
-            .join("CloudStream")
-            .join("smart_state.json")
+        crate::config::app_local_data_dir().join("smart_state.json")
     }
 
     pub fn load_or_init(cfg: &AppConfig) -> Self {
@@ -190,6 +192,7 @@ pub fn is_ignored_filename(rel_path: &str) -> bool {
 /// Spawns a passive, 0%-idle-CPU Windows kernel `ReadDirectoryChangesW` watcher on `offline_root`.
 /// Maps incoming NTFS write notifications to the owning configured offline folder and promotes it
 /// to Smart Sync Tier 0 (5 min) purely in RAM.
+#[cfg(windows)]
 pub fn spawn_offline_activity_watcher(
     offline_root: String,
     configured_folders: Vec<String>,
@@ -298,6 +301,7 @@ pub fn spawn_offline_activity_watcher(
 /// Spawns a passive `ReadDirectoryChangesW` watcher on the CFAPI Sync Root (e.g. `C:\Users\<user>\CloudStream`).
 /// Whenever the user saves/modifies any file inside the Sync Root, it queues a debounced single-file
 /// upload straight to the cloud remote via `rclone copyto` (0 disk scanning!).
+#[cfg(windows)]
 pub fn spawn_cfapi_upload_watcher(
     sync_root: String,
     upload_tx: tokio::sync::mpsc::UnboundedSender<String>,
@@ -388,4 +392,95 @@ pub fn spawn_cfapi_upload_watcher(
             let _ = CloseHandle(dir_handle);
         }
     });
+}
+
+/// Passive kernel filesystem watcher (`inotify` on Linux, `FSEvents` on macOS) for Smart Sync.
+/// Sleeps at 0% idle CPU and promotes touched offline folders to Tier 0 (5 min) in RAM.
+#[cfg(unix)]
+pub fn spawn_offline_activity_watcher(
+    offline_root: String,
+    configured_folders: Vec<String>,
+    ledger: Arc<Mutex<SmartActivityLedger>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    std::thread::spawn(move || {
+        let root_path = PathBuf::from(&offline_root);
+        let _ = fs::create_dir_all(&root_path);
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = match notify::recommended_watcher(move |res| {
+            let _ = tx.send(res);
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                warn!("Smart Sync Unix watcher init failed: {}", e);
+                return;
+            }
+        };
+
+        if let Err(e) = watcher.watch(&root_path, RecursiveMode::Recursive) {
+            warn!(
+                "Smart Sync Unix watcher could not watch {}: {}",
+                offline_root, e
+            );
+            return;
+        }
+
+        info!(
+            "Smart Sync passive watcher active on {} (0% idle CPU / kernel events)",
+            offline_root
+        );
+
+        while !shutdown.load(Ordering::Relaxed) {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Ok(event)) => {
+                    if !matches!(
+                        event.kind,
+                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                    ) {
+                        continue;
+                    }
+                    for p in event.paths {
+                        let Ok(rel) = p.strip_prefix(&root_path) else {
+                            continue;
+                        };
+                        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                        if is_ignored_filename(&rel_slash) {
+                            continue;
+                        }
+                        if let Some(matched) = configured_folders.iter().find(|f| {
+                            let fl = f.to_ascii_lowercase();
+                            let rl = rel_slash.to_ascii_lowercase();
+                            rl == fl || rl.starts_with(&format!("{}/", fl))
+                        }) {
+                            if let Ok(mut guard) = ledger.lock() {
+                                guard.record_touch(matched);
+                            }
+                            info!(
+                                "Smart Sync: '{}' touched -> promoted to Tier 0 (5 min)",
+                                matched
+                            );
+                        }
+                    }
+                }
+                Ok(Err(e)) => warn!("Smart Sync watcher error: {}", e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn spawn_cfapi_upload_watcher(
+    _sync_root: String,
+    _upload_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    _shutdown: Arc<AtomicBool>,
+) {
+    // CFAPI is Windows-only; Linux/macOS rely on rclone FUSE/NFS VFS write-back.
 }

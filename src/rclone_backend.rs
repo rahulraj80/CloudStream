@@ -13,6 +13,49 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Assigns a spawned `rclone` child process to a shared Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Guarantees zero orphaned `rclone.exe` processes even
+/// if `cloudstream.exe` exits unexpectedly or is force-terminated.
+#[cfg(windows)]
+pub fn assign_child_to_job(child: &Child) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB_HANDLE: OnceLock<isize> = OnceLock::new();
+    let job_raw = *JOB_HANDLE.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            return 0;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        job.0 as isize
+    });
+
+    if job_raw != 0 {
+        unsafe {
+            let job = HANDLE(job_raw as *mut c_void);
+            let proc_handle = HANDLE(child.as_raw_handle() as *mut c_void);
+            let _ = AssignProcessToJobObject(job, proc_handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn assign_child_to_job(_child: &Child) {}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RcloneListItem {
     #[serde(rename = "Path")]
@@ -59,7 +102,21 @@ impl RcloneBackend {
     }
 
     pub fn binary_exists(&self) -> bool {
-        Path::new(&self.cfg.binary_path).exists()
+        let p = Path::new(&self.cfg.binary_path);
+        if p.exists() {
+            return true;
+        }
+        // Also support bare binary name (e.g. "rclone") resolved from PATH
+        if !self.cfg.binary_path.contains('/') && !self.cfg.binary_path.contains('\\') {
+            if let Ok(path_var) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    if dir.join(&self.cfg.binary_path).exists() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn config_exists(&self) -> bool {
@@ -91,8 +148,7 @@ impl RcloneBackend {
         let addr = format!("127.0.0.1:{}", self.cfg.rcd_port);
         info!("Starting unmodified rclone rcd on {}...", addr);
 
-        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-        let log_dir = PathBuf::from(&local_app).join("CloudStream").join("logs");
+        let log_dir = crate::config::app_local_data_dir().join("logs");
         let _ = fs::create_dir_all(&log_dir);
         let rcd_log = log_dir.join("rcd.log");
         let rcd_log_str = rcd_log.to_string_lossy().into_owned();
@@ -121,6 +177,7 @@ impl RcloneBackend {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}", self.cfg.binary_path))?;
+        assign_child_to_job(&child);
 
         for _ in 0..30 {
             if let Ok(Some(status)) = child.try_wait() {
@@ -250,7 +307,9 @@ impl RcloneBackend {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let status = cmd.status()?;
+        let mut child = cmd.spawn()?;
+        assign_child_to_job(&child);
+        let status = child.wait()?;
         if status.success() {
             info!("Uploaded '{}' cleanly.", remote_rel_path);
             Ok(())
@@ -271,17 +330,19 @@ impl RcloneBackend {
         effective_bwlimit: &str,
         effective_transfers: u32,
     ) -> Result<()> {
-        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-        let state_dir = PathBuf::from(&local_app).join("CloudStream").join("bisync_work");
-        let log_dir = PathBuf::from(&local_app).join("CloudStream").join("logs");
+        let data_dir = crate::config::app_local_data_dir();
+        let state_dir = data_dir.join("bisync_work");
+        let log_dir = data_dir.join("logs");
         fs::create_dir_all(&state_dir)?;
         fs::create_dir_all(&log_dir)?;
 
         let filter_path = state_dir.join("filters.txt");
-        fs::write(&filter_path, bisync.ignore_patterns.join("\r\n"))?;
+        fs::write(&filter_path, bisync.ignore_patterns.join("\n"))?;
 
-        let win_rel = rel_folder.replace('/', "\\");
-        let local_path = PathBuf::from(&bisync.offline_root).join(&win_rel);
+        let local_path = rel_folder
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .fold(PathBuf::from(&bisync.offline_root), |acc, seg| acc.join(seg));
         fs::create_dir_all(&local_path)?;
 
         let remote_path = format!("{}:{}", self.cfg.remote_name, rel_folder);
@@ -346,7 +407,9 @@ impl RcloneBackend {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let status = cmd.status()?;
+        let mut child = cmd.spawn()?;
+        assign_child_to_job(&child);
+        let status = child.wait()?;
         if status.success() {
             let _ = fs::write(&marker, chrono::Utc::now().to_rfc3339());
             info!("Bisync succeeded for '{}'", rel_folder);

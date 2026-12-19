@@ -2,16 +2,23 @@ use crate::config::{ThermalConfig, ThermalPolicy};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
+
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+#[cfg(windows)]
 use windows::Win32::System::Ioctl::{IOCTL_DISK_PERFORMANCE, IOCTL_STORAGE_QUERY_PROPERTY};
+#[cfg(windows)]
 use windows::Win32::System::IO::DeviceIoControl;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,23 +139,51 @@ pub fn evaluate_thermal_override(
     }
 }
 
-/// Universal SSD temperature + disk throughput reader with 3-stage fallback:
-/// 1. Direct NVMe SMART Log Page 0x02 (Composite + all 8 sensors + Data Units Read/Written + Identify WCTEMP)
-/// 2. Universal Windows `StorageDeviceTemperatureProperty` (SATA, SAS, NVMe, USB-UASP) + `IOCTL_DISK_PERFORMANCE`
-/// 3. Shared telemetry JSON (`C:\ProgramData\CloudStream\thermal.json`) for non-admin desktop tray/GUI sessions
+/// Universal SSD temperature + disk throughput reader with OS-native fallback chain:
+/// - Windows: NVMe SMART Log Page 0x02 -> `StorageDeviceTemperatureProperty` -> shared telemetry JSON
+/// - Linux:   Rootless `/sys/class/hwmon/` (nvme/drivetemp) + `/proc/diskstats` -> shared telemetry JSON
+/// - macOS:   Optional `smartctl` JSON probe -> shared telemetry JSON
 pub fn read_ssd_thermal(cfg: &ThermalConfig) -> Result<SsdThermalReading> {
-    if let Ok(r) = read_nvme_smart_direct(cfg.drive_index) {
-        return Ok(r);
-    }
-    if let Ok(r) = read_windows_storage_temp_direct(cfg.drive_index) {
+    if let Ok(r) = read_direct_thermal(cfg.drive_index) {
         return Ok(r);
     }
     if let Ok(r) = read_shared_telemetry(&cfg.shared_telemetry_path) {
         return Ok(r);
     }
-    Err(anyhow!(
-        "SSD thermal telemetry unavailable (run elevated or start `cloudstream thermal-daemon`)"
-    ))
+    #[cfg(windows)]
+    {
+        Err(anyhow!(
+            "SSD thermal telemetry unavailable (run elevated or start `cloudstream thermal-daemon`)"
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(anyhow!(
+            "SSD thermal telemetry unavailable on this host/VM (Thermal Guard in safe standby)"
+        ))
+    }
+}
+
+/// Reads SSD temperature directly from the OS hardware interface (used by `read_ssd_thermal` and `thermal-daemon`).
+pub fn read_direct_thermal(drive_index: u32) -> Result<SsdThermalReading> {
+    #[cfg(windows)]
+    {
+        read_nvme_smart_direct(drive_index)
+            .or_else(|_| read_windows_storage_temp_direct(drive_index))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_hwmon_thermal(drive_index)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        read_macos_smartctl_thermal(drive_index)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = drive_index;
+        Err(anyhow!("Direct SSD telemetry not implemented on this OS"))
+    }
 }
 
 pub fn write_shared_telemetry(path: &str, reading: &SsdThermalReading) -> Result<()> {
@@ -174,6 +209,7 @@ fn read_shared_telemetry(path: &str) -> Result<SsdThermalReading> {
     Ok(r)
 }
 
+#[cfg(windows)]
 fn open_physical_drive(drive_index: u32) -> Result<HANDLE> {
     let device_path = format!(r"\\.\PhysicalDrive{}", drive_index);
     let wide: Vec<u16> = device_path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -192,6 +228,7 @@ fn open_physical_drive(drive_index: u32) -> Result<HANDLE> {
 }
 
 /// Zero-I/O kernel counter read via `IOCTL_DISK_PERFORMANCE` (returns cumulative BytesRead, BytesWritten).
+#[cfg(windows)]
 fn query_disk_perf_bytes(handle: HANDLE) -> Option<(u64, u64)> {
     let mut out = [0u8; 256];
     let mut returned = 0u32;
@@ -216,6 +253,7 @@ fn query_disk_perf_bytes(handle: HANDLE) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(windows)]
 pub fn read_nvme_smart_direct(drive_index: u32) -> Result<SsdThermalReading> {
     let handle = open_physical_drive(drive_index)?;
     let smart_res = query_nvme_log_page_02(handle);
@@ -238,6 +276,7 @@ pub fn read_nvme_smart_direct(drive_index: u32) -> Result<SsdThermalReading> {
     Ok(reading)
 }
 
+#[cfg(windows)]
 fn query_nvme_log_page_02(handle: HANDLE) -> Result<SsdThermalReading> {
     const HEADER_SIZE: usize = 8;
     const PROTO_SIZE: usize = 40;
@@ -280,6 +319,7 @@ fn query_nvme_log_page_02(handle: HANDLE) -> Result<SsdThermalReading> {
     Err(anyhow!("NVMe SMART Log Page 0x02 query failed"))
 }
 
+#[cfg(windows)]
 fn query_nvme_identify_temps(handle: HANDLE) -> Result<(i32, i32)> {
     const HEADER_SIZE: usize = 8;
     const PROTO_SIZE: usize = 40;
@@ -326,6 +366,7 @@ fn query_nvme_identify_temps(handle: HANDLE) -> Result<(i32, i32)> {
     Err(anyhow!("Identify Controller temperature thresholds unavailable"))
 }
 
+#[cfg(windows)]
 fn parse_nvme_smart(s: &[u8]) -> SsdThermalReading {
     let composite_c = (u16::from_le_bytes([s[1], s[2]]) as i32) - 273;
     let mut sensors = Vec::new();
@@ -359,6 +400,7 @@ fn parse_nvme_smart(s: &[u8]) -> SsdThermalReading {
     }
 }
 
+#[cfg(windows)]
 pub fn read_windows_storage_temp_direct(drive_index: u32) -> Result<SsdThermalReading> {
     let handle = open_physical_drive(drive_index)?;
     let mut query = [0u8; 12];
@@ -424,5 +466,166 @@ pub fn read_windows_storage_temp_direct(drive_index: u32) -> Result<SsdThermalRe
         media_errors: None,
         total_bytes_read: disk_perf.map(|p| p.0),
         total_bytes_written: disk_perf.map(|p| p.1),
+    })
+}
+
+/// Rootless Linux NVMe / SATA SSD thermal + disk throughput reader via `/sys/class/hwmon/` and `/proc/diskstats`.
+#[cfg(target_os = "linux")]
+fn read_linux_hwmon_thermal(drive_index: u32) -> Result<SsdThermalReading> {
+    let hwmon_root = Path::new("/sys/class/hwmon");
+    let mut storage_hwmons: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(hwmon_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(name) = fs::read_to_string(p.join("name")) {
+                let n = name.trim().to_ascii_lowercase();
+                if n == "nvme" || n == "drivetemp" || n.starts_with("sata") || n.starts_with("scsi") {
+                    storage_hwmons.push(p);
+                }
+            }
+        }
+    }
+    storage_hwmons.sort();
+
+    let disk_io = read_linux_proc_diskstats();
+
+    if let Some(dir) = storage_hwmons.get(drive_index as usize).or_else(|| storage_hwmons.first()) {
+        let mut sensors = Vec::new();
+        let mut warn_c: Option<i32> = None;
+        let mut crit_c: Option<i32> = None;
+
+        for idx in 1..=8 {
+            let inp = dir.join(format!("temp{}_input", idx));
+            if let Ok(raw) = fs::read_to_string(&inp) {
+                if let Ok(mc) = raw.trim().parse::<i32>() {
+                    let c = mc / 1000;
+                    if c > -40 && c < 150 {
+                        sensors.push(c);
+                    }
+                }
+            }
+            if warn_c.is_none() {
+                if let Ok(raw) = fs::read_to_string(dir.join(format!("temp{}_max", idx))) {
+                    if let Ok(mc) = raw.trim().parse::<i32>() {
+                        let c = mc / 1000;
+                        if c > 40 && c < 130 {
+                            warn_c = Some(c);
+                        }
+                    }
+                }
+            }
+            if crit_c.is_none() {
+                if let Ok(raw) = fs::read_to_string(dir.join(format!("temp{}_crit", idx))) {
+                    if let Ok(mc) = raw.trim().parse::<i32>() {
+                        let c = mc / 1000;
+                        if c > 40 && c < 140 {
+                            crit_c = Some(c);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !sensors.is_empty() {
+            let composite = sensors[0];
+            let peak = sensors.iter().copied().fold(composite, i32::max);
+            return Ok(SsdThermalReading {
+                source: "linux_hwmon".into(),
+                timestamp_utc: Utc::now(),
+                composite_temp_c: composite,
+                sensors_c: sensors,
+                peak_temp_c: peak,
+                warning_threshold_c: warn_c,
+                critical_threshold_c: crit_c,
+                critical_warning: None,
+                available_spare_pct: None,
+                percentage_used: None,
+                power_on_hours: None,
+                unsafe_shutdowns: None,
+                media_errors: None,
+                total_bytes_read: disk_io.map(|d| d.0),
+                total_bytes_written: disk_io.map(|d| d.1),
+            });
+        }
+    }
+
+    Err(anyhow!(
+        "No Linux storage hwmon sensor found (nvme/drivetemp); Thermal Guard in standby"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_diskstats() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/diskstats").ok()?;
+    let mut read_sectors: u64 = 0;
+    let mut write_sectors: u64 = 0;
+    let mut found = false;
+
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let dev = cols[2];
+        let is_whole_nvme = dev.starts_with("nvme") && !dev.contains('p');
+        let is_whole_sd = (dev.starts_with("sd") || dev.starts_with("vd"))
+            && dev.len() == 3
+            && dev.chars().nth(2).map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
+        if is_whole_nvme || is_whole_sd {
+            if let (Ok(rs), Ok(ws)) = (cols[5].parse::<u64>(), cols[9].parse::<u64>()) {
+                read_sectors = read_sectors.saturating_add(rs);
+                write_sectors = write_sectors.saturating_add(ws);
+                found = true;
+            }
+        }
+    }
+
+    if found {
+        Some((read_sectors.saturating_mul(512), write_sectors.saturating_mul(512)))
+    } else {
+        None
+    }
+}
+
+/// Optional macOS SSD thermal reader via `smartctl -j -A /dev/diskN` if `smartmontools` is installed.
+#[cfg(target_os = "macos")]
+fn read_macos_smartctl_thermal(drive_index: u32) -> Result<SsdThermalReading> {
+    let dev = format!("/dev/disk{}", drive_index);
+    let out = std::process::Command::new("smartctl")
+        .args(["-j", "-A", &dev])
+        .output()?;
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let temp = val
+        .get("temperature")
+        .and_then(|t| t.get("current"))
+        .and_then(|c| c.as_i64())
+        .ok_or_else(|| anyhow!("No temperature field in smartctl JSON"))? as i32;
+    let spare = val
+        .get("nvme_smart_health_information_log")
+        .and_then(|l| l.get("available_spare"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u8);
+    let wear = val
+        .get("nvme_smart_health_information_log")
+        .and_then(|l| l.get("percentage_used"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u8);
+
+    Ok(SsdThermalReading {
+        source: "macos_smartctl".into(),
+        timestamp_utc: Utc::now(),
+        composite_temp_c: temp,
+        sensors_c: vec![temp],
+        peak_temp_c: temp,
+        warning_threshold_c: None,
+        critical_threshold_c: None,
+        critical_warning: None,
+        available_spare_pct: spare,
+        percentage_used: wear,
+        power_on_hours: None,
+        unsafe_shutdowns: None,
+        media_errors: None,
+        total_bytes_read: None,
+        total_bytes_written: None,
     })
 }

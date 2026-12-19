@@ -10,14 +10,55 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Checks whether the WinFsp runtime driver/DLL is installed on this Windows machine.
-pub fn is_winfsp_installed() -> bool {
-    Path::new(r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll").exists()
-        || Path::new(r"C:\Program Files\WinFsp\bin\winfsp-x64.dll").exists()
+/// Human-friendly name of the native virtual filesystem mount engine on this OS.
+pub fn mount_engine_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "WinFsp"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "FUSE3"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "NFS / macFUSE"
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        "FUSE"
+    }
 }
 
-/// Manages a WinFsp virtual drive mount (e.g. O:\) backed by unmodified `rclone mount`
-/// with SSD-protective VFS cache caps and network-mode anti-crawl flags.
+/// Checks whether the OS virtual filesystem mount driver/runtime is available.
+/// - Windows: WinFsp (`winfsp-x64.dll`)
+/// - Linux:   Kernel FUSE (`/dev/fuse` + `fusermount3`/`fusermount`)
+/// - macOS:   Built-in `rclone nfsmount` (always available) or `macFUSE`
+pub fn is_winfsp_installed() -> bool {
+    #[cfg(windows)]
+    {
+        Path::new(r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll").exists()
+            || Path::new(r"C:\Program Files\WinFsp\bin\winfsp-x64.dll").exists()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/dev/fuse").exists()
+            || Path::new("/usr/bin/fusermount3").exists()
+            || Path::new("/bin/fusermount3").exists()
+            || Path::new("/usr/bin/fusermount").exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Manages a virtual cloud mount (`O:` via WinFsp on Windows, `~/CloudStream` via FUSE3 on Linux,
+/// or `rclone nfsmount`/macFUSE on macOS) backed by unmodified `rclone`.
 pub struct WinFspMount {
     rclone_cfg: RcloneConfig,
     mount_cfg: WinFspConfig,
@@ -34,8 +75,35 @@ impl WinFspMount {
     }
 
     pub fn is_drive_mounted(&self) -> bool {
-        let root = format!("{}\\", self.mount_cfg.drive_letter.trim_end_matches('\\'));
-        Path::new(&root).exists()
+        #[cfg(windows)]
+        {
+            let root = format!("{}\\", self.mount_cfg.drive_letter.trim_end_matches('\\'));
+            Path::new(&root).exists()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let target = self.mount_cfg.drive_letter.trim_end_matches('/');
+            if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+                return mounts
+                    .lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some(target));
+            }
+            false
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let target = self.mount_cfg.drive_letter.trim_end_matches('/');
+            if let Ok(out) = Command::new("mount").output() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let needle = format!(" on {} ", target);
+                return txt.contains(&needle);
+            }
+            false
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
     }
 
     pub fn start(&mut self) -> Result<()> {
@@ -44,32 +112,49 @@ impl WinFspMount {
         }
         if !is_winfsp_installed() {
             return Err(anyhow!(
-                "WinFsp runtime not detected (expected winfsp-x64.dll). Install WinFsp first."
+                "{} runtime not detected. Install {} first.",
+                mount_engine_name(),
+                mount_engine_name()
             ));
         }
         if self.is_drive_mounted() {
             info!(
-                "WinFsp drive {} is already mounted; reusing active mount.",
+                "{} mount '{}' is already active; reusing mount.",
+                mount_engine_name(),
                 self.mount_cfg.drive_letter
             );
             return Ok(());
         }
 
         fs::create_dir_all(&self.mount_cfg.cache_dir)?;
-        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-        let log_dir = format!(r"{}\CloudStream\logs", local_app);
+
+        #[cfg(not(windows))]
+        {
+            fs::create_dir_all(&self.mount_cfg.drive_letter)?;
+        }
+
+        let log_dir = crate::config::app_local_data_dir().join("logs");
         fs::create_dir_all(&log_dir)?;
-        let log_file = format!(r"{}\winfsp_mount.log", log_dir);
+        let log_file = log_dir.join("mount.log").to_string_lossy().into_owned();
 
         let remote_spec = format!("{}:", self.rclone_cfg.remote_name);
+
+        #[cfg(target_os = "macos")]
+        let subcommand = if Path::new("/Library/Filesystems/macfuse.fs").exists() {
+            "mount"
+        } else {
+            "nfsmount"
+        };
+        #[cfg(not(target_os = "macos"))]
+        let subcommand = "mount";
+
+        #[allow(unused_mut)]
         let mut args = vec![
-            "mount".to_string(),
+            subcommand.to_string(),
             remote_spec,
             self.mount_cfg.drive_letter.clone(),
             "--config".into(),
             self.rclone_cfg.config_path.clone(),
-            "--volname".into(),
-            self.mount_cfg.volume_name.clone(),
             "--vfs-cache-mode".into(),
             "full".into(),
             "--vfs-cache-max-size".into(),
@@ -96,13 +181,20 @@ impl WinFspMount {
             "INFO".into(),
         ];
 
-        if self.mount_cfg.network_mode {
-            args.push("--network-mode".into());
+        #[cfg(windows)]
+        {
+            args.push("--volname".into());
+            args.push(self.mount_cfg.volume_name.clone());
+            if self.mount_cfg.network_mode {
+                args.push("--network-mode".into());
+            }
         }
 
         info!(
-            "Mounting WinFsp virtual drive {} ({})...",
-            self.mount_cfg.drive_letter, self.mount_cfg.volume_name
+            "Mounting {} virtual drive {} ({})...",
+            mount_engine_name(),
+            self.mount_cfg.drive_letter,
+            self.mount_cfg.volume_name
         );
 
         let mut cmd = Command::new(&self.rclone_cfg.binary_path);
@@ -116,16 +208,39 @@ impl WinFspMount {
 
         let child = cmd
             .spawn()
-            .with_context(|| "Failed to spawn rclone WinFsp mount")?;
+            .with_context(|| format!("Failed to spawn rclone {}", subcommand))?;
+        crate::rclone_backend::assign_child_to_job(&child);
         self.child = Some(child);
         Ok(())
     }
 
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            info!("Stopping WinFsp mount ({})...", self.mount_cfg.drive_letter);
+            info!(
+                "Stopping {} mount ({})...",
+                mount_engine_name(),
+                self.mount_cfg.drive_letter
+            );
             let _ = child.kill();
             let _ = child.wait();
+
+            #[cfg(target_os = "linux")]
+            {
+                let _ = Command::new("fusermount3")
+                    .args(["-u", &self.mount_cfg.drive_letter])
+                    .status()
+                    .or_else(|_| {
+                        Command::new("fusermount")
+                            .args(["-u", &self.mount_cfg.drive_letter])
+                            .status()
+                    });
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("umount")
+                    .arg(&self.mount_cfg.drive_letter)
+                    .status();
+            }
         }
     }
 }

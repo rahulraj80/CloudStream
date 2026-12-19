@@ -145,7 +145,55 @@ impl RuntimeState {
         }
     }
 
+    /// Rich multi-line hover tooltip (fits safely within Windows 127-char NOTIFYICONDATAW.szTip).
     pub fn tooltip_text(&self) -> String {
+        let mode = match self.sync_mode {
+            SyncMode::Smart => "Smart Sync",
+            SyncMode::Scheduled => "Scheduled",
+        };
+        let status_line = if let Some(p) = self.pause_status_text() {
+            format!("CloudStream — {}", p)
+        } else if self.thermal_override == ThermalOverrideState::ThermalPause {
+            "CloudStream — Thermal Pause".into()
+        } else if self.is_syncing {
+            format!("CloudStream — Syncing ({})", mode)
+        } else {
+            format!("CloudStream — {}", mode)
+        };
+
+        let therm_tag = match self.thermal_override {
+            ThermalOverrideState::Cool => "Cool",
+            ThermalOverrideState::SoftThrottle => "Warm",
+            ThermalOverrideState::ThermalPause => "Hot!",
+        };
+        let ssd_line = match &self.latest_thermal {
+            Some(r) => format!("SSD: {} ({})", r.compact_label(), therm_tag),
+            None => "SSD: Standby (N/A)".into(),
+        };
+
+        let io_line = format!(
+            "I/O: R {:.1} / W {:.1} MB/s",
+            self.live_read_mb_s, self.live_write_mb_s
+        );
+
+        let perf_short = match self.performance {
+            PerformanceProfile::Quiet => "Quiet 15M",
+            PerformanceProfile::Normal => "Normal 40M",
+            PerformanceProfile::FullSpeed => "Full Speed",
+        };
+        let guard_short = match self.thermal_policy {
+            ThermalPolicy::Conservative => "Conservative",
+            ThermalPolicy::Balanced => "Balanced",
+            ThermalPolicy::Relaxed => "Relaxed",
+            ThermalPolicy::Off => "Off",
+        };
+        let cfg_line = format!("{} | Guard: {}", perf_short, guard_short);
+
+        format!("{}\n{}\n{}\n{}", status_line, ssd_line, io_line, cfg_line)
+    }
+
+    /// Compact single-line header for popup context menus.
+    pub fn status_header_text(&self) -> String {
         let mode = match self.sync_mode {
             SyncMode::Smart => "Smart Sync",
             SyncMode::Scheduled => "Scheduled",
@@ -155,13 +203,11 @@ impl RuntimeState {
             None => "SSD N/A".into(),
         };
         if let Some(p) = self.pause_status_text() {
-            format!("CloudStream — {} | {}", p, ssd)
-        } else if self.thermal_override == ThermalOverrideState::ThermalPause {
-            format!("CloudStream — Thermal Pause | {}", ssd)
+            format!("{} | {}", p, ssd)
         } else if self.is_syncing {
-            format!("CloudStream — Syncing ({}) | {}", mode, ssd)
+            format!("Syncing ({}) | {}", mode, ssd)
         } else {
-            format!("CloudStream — {} | {}", mode, ssd)
+            format!("{} | {}", mode, ssd)
         }
     }
 }

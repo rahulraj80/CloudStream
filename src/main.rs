@@ -97,9 +97,24 @@ fn detach_console_if_gui() {
     }
 }
 
+#[cfg(windows)]
+struct InstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct InstanceGuard(std::fs::File);
+
 /// Ensures only ONE CloudStream GUI/daemon instance runs per desktop user session.
-/// Returns `Some(HANDLE)` if we acquired the lock, or `None` if an existing instance is already active.
-fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
+#[cfg(windows)]
+fn acquire_single_instance_mutex() -> Option<InstanceGuard> {
     let name: Vec<u16> = "Local\\CloudStreamGuiSingleInstance\0"
         .encode_utf16()
         .collect();
@@ -116,7 +131,27 @@ fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE>
             let _ = windows::Win32::Foundation::CloseHandle(h);
             return None;
         }
-        Some(h)
+        Some(InstanceGuard(h))
+    }
+}
+
+#[cfg(unix)]
+fn acquire_single_instance_mutex() -> Option<InstanceGuard> {
+    use std::os::unix::io::AsRawFd;
+    let dir = config::app_local_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let lock_path = dir.join("instance.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Some(InstanceGuard(file))
+    } else {
+        None
     }
 }
 
@@ -239,9 +274,7 @@ fn main() -> Result<()> {
 
                 let interval = std::time::Duration::from_secs(5);
                 while !shutdown.load(Ordering::Relaxed) {
-                    match thermal::read_nvme_smart_direct(cfg.thermal.drive_index).or_else(|_| {
-                        thermal::read_windows_storage_temp_direct(cfg.thermal.drive_index)
-                    }) {
+                    match thermal::read_direct_thermal(cfg.thermal.drive_index) {
                         Ok(reading) => {
                             if let Err(e) = thermal::write_shared_telemetry(
                                 &cfg.thermal.shared_telemetry_path,
@@ -284,9 +317,13 @@ fn main() -> Result<()> {
                 cfg.rclone.config_path,
                 backend.config_exists()
             );
-            println!("WinFsp Runtime : installed={}", winfsp::is_winfsp_installed());
             println!(
-                "WinFsp Drive   : {} (mounted={})",
+                "{:<15}: installed={}",
+                format!("{} Runtime", winfsp::mount_engine_name()),
+                winfsp::is_winfsp_installed()
+            );
+            println!(
+                "Mount Target   : {} (mounted={})",
                 cfg.winfsp.drive_letter,
                 mount.is_drive_mounted()
             );
@@ -384,6 +421,7 @@ fn main() -> Result<()> {
             let shutdown = Arc::new(AtomicBool::new(false));
             let show_gui = Arc::new(AtomicBool::new(!minimized));
             let open_about = Arc::new(AtomicBool::new(false));
+            let gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
             state
@@ -502,7 +540,7 @@ fn main() -> Result<()> {
                 (backend, winfsp_mount, cfapi_conn)
             });
 
-            // Launch native Win32 System Tray
+            // Launch native System Tray
             if !no_tray {
                 tray::run_tray_thread(
                     cfg.cfapi.sync_root_path.clone(),
@@ -513,6 +551,7 @@ fn main() -> Result<()> {
                     cmd_tx.clone(),
                     show_gui.clone(),
                     open_about.clone(),
+                    gui_ctx.clone(),
                     shutdown.clone(),
                 );
             }
@@ -524,21 +563,35 @@ fn main() -> Result<()> {
                     sh.store(true, Ordering::Relaxed);
                 });
                 while !shutdown.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             } else {
                 // Hide console window when running as first-class desktop GUI app
                 detach_console_if_gui();
-                let _ = gui::launch_gui(
-                    cfg_shared,
-                    cfg_path,
-                    state,
-                    ledger,
-                    cmd_tx,
-                    show_gui,
-                    open_about,
-                    shutdown.clone(),
-                );
+
+                // TRUE ZERO-CPU LAZY STARTUP FOR `--minimized`:
+                // Do not initialize OpenGL/eframe at all until the user actually left-clicks
+                // the systray icon, opens About, or re-launches CloudStream!
+                while minimized
+                    && !show_gui.load(Ordering::Relaxed)
+                    && !shutdown.load(Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+
+                if !shutdown.load(Ordering::Relaxed) {
+                    let _ = gui::launch_gui(
+                        cfg_shared,
+                        cfg_path,
+                        state,
+                        ledger,
+                        cmd_tx,
+                        show_gui,
+                        open_about,
+                        gui_ctx,
+                        shutdown.clone(),
+                    );
+                }
                 shutdown.store(true, Ordering::Relaxed);
             }
 

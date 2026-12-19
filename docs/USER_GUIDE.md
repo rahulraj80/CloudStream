@@ -1,6 +1,6 @@
 # CloudStream User Guide
 
-Welcome to **CloudStream** — a lightweight, native Rust cloud streaming, adaptive offline sync, and SSD thermal protection suite for Windows 10/11 powered by unmodified [`rclone`](https://rclone.org).
+Welcome to **CloudStream** — a lightweight, cross-platform native Rust cloud streaming, adaptive offline sync, and SSD thermal protection suite for **Windows, Linux, and macOS** powered by unmodified [`rclone`](https://rclone.org).
 
 This guide walks you through setup, daily usage, every tab in the desktop GUI, the System Tray menu, and CLI commands so you know exactly what to expect.
 
@@ -27,7 +27,7 @@ This guide walks you through setup, daily usage, every tab in the desktop GUI, t
 
 ## What to Expect
 
-- **Tiny Footprint:** ~50–70 MB total RAM while active, **0% idle CPU**, **0% idle GPU** when minimized to the tray, and **0 idle disk scanning**.
+- **Tiny Footprint:** ~22 MB RAM and **0.0% idle CPU / 0% idle GPU** when minimized in the System Tray; **0 idle disk scanning**.
 - **On-Demand Streaming:** Browse hundreds of gigabytes of cloud files without downloading them locally. Files stream on demand when opened and upload automatically after saving.
 - **No Lock-In:** Your cloud credentials stay inside official `rclone.conf`. CloudStream never modifies `rclone` and works with OneDrive, Google Drive, Dropbox, SharePoint, S3, WebDAV, and 70+ remotes.
 - **SSD Protection:** Runs at full chosen speed while your SSD is cool, and automatically steps down or pauses background sync *only* when your SSD controller or NAND approaches warm/hot thresholds.
@@ -38,28 +38,49 @@ This guide walks you through setup, daily usage, every tab in the desktop GUI, t
 
 ### Prerequisites
 
-1. **Windows 10 (1903+) or Windows 11 (64-bit)**
-2. **Official `rclone`** installed and configured with at least one remote:
+#### Windows (10 / 11, 64-bit)
+1. Install official **`rclone`** and configure at least one remote:
    ```powershell
    winget install Rclone.Rclone
    rclone config
    ```
-   *(Default expected path: `C:\Program Files\rclone\rclone.exe`. You can customize `rclone.binary_path` and `rclone.remote_name` in `cloudstream.toml`.)*
-3. **Optional — WinFsp** (needed only if you want the `O:\` virtual network drive in addition to Windows Cloud Files API):
+2. *(Optional, for `O:\` virtual drive mode)* Install **WinFsp**:
    ```powershell
    winget install WinFsp.WinFsp
    ```
+3. Download `cloudstream-v0.4.0-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and run `cloudstream.exe init-config` then `cloudstream.exe run`.
 
-### First Run
-
-1. Download `cloudstream.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases) (or build from source with `cargo build --release`).
-2. Generate your default configuration file (`%APPDATA%\CloudStream\cloudstream.toml`):
-   ```powershell
-   cloudstream.exe init-config
+#### Linux (`x86_64` & `aarch64`)
+1. Install **`rclone`** and **`fuse3`** (usually pre-installed):
+   ```bash
+   sudo apt install rclone fuse3
+   rclone config
    ```
-3. Edit `cloudstream.toml` to confirm your `remote_name` (e.g., `onedrive`, `gdrive`, `dropbox`) and any folders you want mirrored offline under `[[bisync.tiers]]`.
-4. Launch **CloudStream** by double-clicking `cloudstream.exe` (or running `cloudstream.exe run`).
-5. *(Optional)* Enable auto-start with Windows from **Settings & Logs** in the GUI or via `cloudstream.exe startup enable`.
+2. Download `cloudstream-v0.4.0-linux-x64` (or `linux-aarch64`) from [Releases](https://github.com/rahulraj80/CloudStream/releases) (or run `cargo install --git https://github.com/rahulraj80/CloudStream`):
+   ```bash
+   chmod +x cloudstream-v0.4.0-linux-x64
+   sudo mv cloudstream-v0.4.0-linux-x64 /usr/local/bin/cloudstream
+   cloudstream init-config
+   cloudstream run
+   ```
+   - Config lives at `~/.config/CloudStream/cloudstream.toml`.
+   - Default FUSE3 mount is `~/CloudStream`, and SSD temperature + throughput telemetry work **without root** via `/sys/class/hwmon` and `/proc/diskstats`.
+   - Login auto-start (`cloudstream startup enable`) creates `~/.config/autostart/cloudstream.desktop`.
+
+#### macOS (`arm64` & `x86_64`)
+1. Install **`rclone`** (and optionally `smartmontools` for SSD temps) via Homebrew:
+   ```bash
+   brew install rclone
+   rclone config
+   ```
+2. Install CloudStream via Cargo:
+   ```bash
+   cargo install --git https://github.com/rahulraj80/CloudStream
+   cloudstream init-config
+   cloudstream run
+   ```
+   - Uses built-in `rclone nfsmount` by default (no kernel extension/SIP changes required), or `rclone mount` automatically if `macFUSE` is installed.
+   - Login auto-start (`cloudstream startup enable`) creates `~/Library/LaunchAgents/com.cloudstream.agent.plist`.
 
 ---
 
@@ -154,8 +175,14 @@ Right-clicking the CloudStream icon in the Windows notification area gives insta
 - **About CloudStream...** & **Project Website (GitHub)**
 - **Exit CloudStream**
 
-Hovering over the tray icon displays a live tooltip such as:
-`CloudStream — Smart Sync | SSD 38°C (Ctrl 50°C)`
+Hovering over the tray icon displays a live 4-line status summary (sync state, SSD NAND & Controller temperatures + thermal guard state, live Read/Write MB/s throughput, and active performance/guard profile):
+```text
+CloudStream — Smart Sync
+SSD: NAND 36°C / Ctrl 48°C (Cool)
+I/O: R 1.2 / W 0.4 MB/s
+Normal 40M | Guard: Balanced
+```
+Left-clicking the tray icon opens/focuses the dashboard immediately; right-clicking opens the full control menu.
 
 ---
 

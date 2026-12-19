@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod imp {
 use crate::config::CfApiConfig;
 use crate::rclone_backend::{RcloneBackend, RcloneListItem};
 use anyhow::{anyhow, Context, Result};
@@ -739,3 +741,59 @@ unsafe extern "system" fn on_notify_dehydrate(
         info!("CFAPI ACK_DEHYDRATE succeeded.");
     }
 }
+} // mod imp
+
+#[cfg(windows)]
+pub use imp::{
+    populate_directory, register_sync_root, set_pin_state, unregister_sync_root, CfApiConnection,
+};
+
+#[cfg(not(windows))]
+mod non_windows {
+    use crate::config::CfApiConfig;
+    use crate::rclone_backend::RcloneBackend;
+    use anyhow::{anyhow, Result};
+    use std::path::Path;
+
+    pub struct CfApiConnection;
+
+    impl CfApiConnection {
+        pub fn connect(
+            _cfg: &CfApiConfig,
+            _rcd_base_url: String,
+            _remote_name: String,
+            _rt_handle: tokio::runtime::Handle,
+        ) -> Result<Self> {
+            Err(anyhow!(
+                "Windows Cloud Files API (CFAPI) is Windows-only; use the native FUSE/NFS mount on Linux/macOS."
+            ))
+        }
+    }
+
+    pub fn register_sync_root(_cfg: &CfApiConfig) -> Result<()> {
+        Err(anyhow!("CFAPI Sync Root is Windows-only; use the FUSE/NFS mount on Linux/macOS."))
+    }
+
+    pub fn unregister_sync_root(_cfg: &CfApiConfig) -> Result<()> {
+        Err(anyhow!("CFAPI Sync Root is Windows-only."))
+    }
+
+    pub async fn populate_directory(
+        _cfg: &CfApiConfig,
+        _backend: &RcloneBackend,
+        _rel_subpath: &str,
+    ) -> Result<usize> {
+        Err(anyhow!("CFAPI Sync Root is Windows-only."))
+    }
+
+    pub fn set_pin_state(_file_path: &Path, _pin: bool) -> Result<()> {
+        Err(anyhow!(
+            "CFAPI Pin/Unpin is Windows-only; on Linux/macOS add folders to Smart Sync offline tiers instead."
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub use non_windows::{
+    populate_directory, register_sync_root, set_pin_state, unregister_sync_root, CfApiConnection,
+};

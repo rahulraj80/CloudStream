@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod imp {
 use crate::config::{PerformanceProfile, SyncMode, ThermalPolicy};
 use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,7 +84,17 @@ struct TrayContext {
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
     open_about: Arc<AtomicBool>,
+    gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     shutdown: Arc<AtomicBool>,
+}
+
+fn wake_gui_now(ctx: &TrayContext) {
+    ctx.show_gui.store(true, Ordering::Relaxed);
+    if let Ok(guard) = ctx.gui_ctx.lock() {
+        if let Some(egui_ctx) = guard.as_ref() {
+            egui_ctx.request_repaint();
+        }
+    }
 }
 
 static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
@@ -131,6 +143,7 @@ pub fn run_tray_thread(
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
     open_about: Arc<AtomicBool>,
+    gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     shutdown: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || unsafe {
@@ -143,6 +156,7 @@ pub fn run_tray_thread(
             cmd_tx,
             show_gui,
             open_about,
+            gui_ctx,
             shutdown,
         });
 
@@ -193,7 +207,7 @@ pub fn run_tray_thread(
             nid.szTip[i] = ch;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, 5_000, None);
+        let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, 3_000, None);
         let _ = show_existing_message_id();
         info!("System tray icon initialized.");
 
@@ -215,7 +229,7 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     if msg != 0 && Some(msg) == WM_SHOW_EXISTING.get().copied() {
         if let Some(ctx) = TRAY_CTX.get() {
-            ctx.show_gui.store(true, Ordering::Relaxed);
+            wake_gui_now(ctx);
         }
         return LRESULT(0);
     }
@@ -236,7 +250,7 @@ unsafe extern "system" fn wnd_proc(
             let ev = lparam.0 as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 if let Some(ctx) = TRAY_CTX.get() {
-                    ctx.show_gui.store(true, Ordering::Relaxed);
+                    wake_gui_now(ctx);
                 }
             } else if ev == WM_RBUTTONUP {
                 show_context_menu(hwnd);
@@ -264,7 +278,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     let open_gui = to_wide("Open CloudStream Dashboard");
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_GUI, PCWSTR(open_gui.as_ptr()));
-    let hdr = to_wide(&st.tooltip_text());
+    let hdr = to_wide(&st.status_header_text());
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -395,7 +409,7 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
     let Some(ctx) = TRAY_CTX.get() else { return };
     match cmd {
         CMD_OPEN_GUI => {
-            ctx.show_gui.store(true, Ordering::Relaxed);
+            wake_gui_now(ctx);
         }
         CMD_SYNC_ALL => {
             let _ = ctx.cmd_tx.send(SyncCommand::SyncAllNow);
@@ -501,14 +515,487 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
         CMD_OPEN_CONFIG => open_path_in_shell(&ctx.config_path),
         CMD_OPEN_ABOUT => {
             ctx.open_about.store(true, Ordering::Relaxed);
-            ctx.show_gui.store(true, Ordering::Relaxed);
+            wake_gui_now(ctx);
         }
         CMD_OPEN_WEBSITE => open_path_in_shell("https://github.com/rahulraj80/CloudStream"),
         CMD_EXIT => {
             ctx.shutdown.store(true, Ordering::Relaxed);
-            ctx.show_gui.store(true, Ordering::Relaxed);
+            wake_gui_now(ctx);
             unsafe { PostQuitMessage(0) };
         }
         _ => {}
     }
 }
+} // mod imp
+
+#[cfg(windows)]
+pub use imp::{notify_existing_instance_to_show, open_path_in_shell, run_tray_thread};
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use crate::config::{PerformanceProfile, SyncMode, ThermalPolicy};
+    use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
+    use ksni::blocking::TrayMethods;
+    use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
+    use ksni::{Icon, MenuItem, ToolTip, Tray};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tracing::{info, warn};
+
+    pub fn notify_existing_instance_to_show() {
+        // On Linux, single-instance lock exits quietly if already active in the tray.
+    }
+
+    pub fn open_path_in_shell(path: &str) {
+        let _ = Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    fn embedded_argb_icon() -> Vec<Icon> {
+        let rgba = include_bytes!("../assets/cloudstream_64.rgba");
+        let mut argb = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            argb.push(px[3]); // A
+            argb.push(px[0]); // R
+            argb.push(px[1]); // G
+            argb.push(px[2]); // B
+        }
+        vec![Icon {
+            width: 64,
+            height: 64,
+            data: argb,
+        }]
+    }
+
+    struct LinuxTray {
+        mount_path: String,
+        offline_root: String,
+        config_path: String,
+        state: Arc<Mutex<RuntimeState>>,
+        cmd_tx: SyncCommandSender,
+        show_gui: Arc<AtomicBool>,
+        open_about: Arc<AtomicBool>,
+        gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+        shutdown: Arc<AtomicBool>,
+        icon: Vec<Icon>,
+    }
+
+    impl LinuxTray {
+        fn wake_gui(&self) {
+            self.show_gui.store(true, Ordering::Relaxed);
+            if let Ok(g) = self.gui_ctx.lock() {
+                if let Some(c) = g.as_ref() {
+                    c.request_repaint();
+                }
+            }
+        }
+    }
+
+    impl Tray for LinuxTray {
+        fn id(&self) -> String {
+            "cloudstream".into()
+        }
+
+        fn title(&self) -> String {
+            "CloudStream".into()
+        }
+
+        fn tool_tip(&self) -> ToolTip {
+            let body = self
+                .state
+                .lock()
+                .map(|st| st.tooltip_text())
+                .unwrap_or_else(|_| "CloudStream".into());
+            ToolTip {
+                title: "CloudStream".into(),
+                description: body,
+                ..Default::default()
+            }
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            self.icon.clone()
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.wake_gui();
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            let st = self.state.lock().unwrap().clone();
+            let live_therm = match &st.latest_thermal {
+                Some(r) => format!("Live: {} | {}", r.compact_label(), st.thermal_override.label()),
+                None => "Live: Standby (no storage hwmon sensor)".into(),
+            };
+
+            vec![
+                StandardItem {
+                    label: "Open CloudStream Dashboard".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.wake_gui();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: st.status_header_text(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                SubMenu {
+                    label: "Sync Immediately".into(),
+                    submenu: vec![
+                        StandardItem {
+                            label: "Sync All Offline Folders Now".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                let _ = this.cmd_tx.send(SyncCommand::SyncAllNow);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Sync Tier 0 (Hot / Active) Now".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                let _ = this.cmd_tx.send(SyncCommand::SyncTier0Now);
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
+                    ..Default::default()
+                }
+                .into(),
+                SubMenu {
+                    label: if st.pause_status_text().is_some() {
+                        "Pause Sync (Currently Paused)".into()
+                    } else {
+                        "Pause Sync".into()
+                    },
+                    submenu: vec![
+                        StandardItem {
+                            label: "Pause for 2 Hours".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.pause_for_hours(2);
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Pause for 8 Hours".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.pause_for_hours(8);
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Pause for 24 Hours".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.pause_for_hours(24);
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Pause Indefinitely".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.pause_indefinitely();
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        MenuItem::Separator,
+                        StandardItem {
+                            label: "Resume Sync Now".into(),
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.resume();
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
+                    ..Default::default()
+                }
+                .into(),
+                SubMenu {
+                    label: "Sync Mode".into(),
+                    submenu: vec![
+                        CheckmarkItem {
+                            label: "Smart Sync (Adaptive 5m / 30m / 2h / 12h)".into(),
+                            checked: st.sync_mode == SyncMode::Smart,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.sync_mode = SyncMode::Smart;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        CheckmarkItem {
+                            label: "Scheduled Sync (Fixed Tiers)".into(),
+                            checked: st.sync_mode == SyncMode::Scheduled,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.sync_mode = SyncMode::Scheduled;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
+                    ..Default::default()
+                }
+                .into(),
+                SubMenu {
+                    label: "Performance (When Cool)".into(),
+                    submenu: vec![
+                        CheckmarkItem {
+                            label: "Quiet (15 MB/s, 1 transfer)".into(),
+                            checked: st.performance == PerformanceProfile::Quiet,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.performance = PerformanceProfile::Quiet;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        CheckmarkItem {
+                            label: "Normal (40 MB/s, 2 transfers)".into(),
+                            checked: st.performance == PerformanceProfile::Normal,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.performance = PerformanceProfile::Normal;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        CheckmarkItem {
+                            label: "Full Speed (Uncapped, 4 transfers)".into(),
+                            checked: st.performance == PerformanceProfile::FullSpeed,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.performance = PerformanceProfile::FullSpeed;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
+                    ..Default::default()
+                }
+                .into(),
+                SubMenu {
+                    label: "Thermal Guard (Overrides Speed)".into(),
+                    submenu: vec![
+                        StandardItem {
+                            label: live_therm,
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        MenuItem::Separator,
+                        CheckmarkItem {
+                            label: "Conservative (62°C / 68°C)".into(),
+                            checked: st.thermal_policy == ThermalPolicy::Conservative,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.thermal_policy = ThermalPolicy::Conservative;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        CheckmarkItem {
+                            label: "Balanced (65°C / 72°C)".into(),
+                            checked: st.thermal_policy == ThermalPolicy::Balanced,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.thermal_policy = ThermalPolicy::Balanced;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        CheckmarkItem {
+                            label: "Relaxed (70°C / 76°C)".into(),
+                            checked: st.thermal_policy == ThermalPolicy::Relaxed,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.thermal_policy = ThermalPolicy::Relaxed;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                        CheckmarkItem {
+                            label: "Off (No Thermal Override)".into(),
+                            checked: st.thermal_policy == ThermalPolicy::Off,
+                            activate: Box::new(|this: &mut Self| {
+                                if let Ok(mut s) = this.state.lock() {
+                                    s.thermal_policy = ThermalPolicy::Off;
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Open Cloud Mount (FUSE3)".into(),
+                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.mount_path)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Open Offline Folder".into(),
+                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.offline_root)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Open Config (cloudstream.toml)".into(),
+                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.config_path)),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "About CloudStream...".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.open_about.store(true, Ordering::Relaxed);
+                        this.wake_gui();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Project Website (GitHub)".into(),
+                    activate: Box::new(|_this: &mut Self| {
+                        open_path_in_shell("https://github.com/rahulraj80/CloudStream");
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Exit CloudStream".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.shutdown.store(true, Ordering::Relaxed);
+                        this.wake_gui();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    pub fn run_tray_thread(
+        _cfapi_path: String,
+        winfsp_drive: String,
+        offline_root: String,
+        config_path: String,
+        state: Arc<Mutex<RuntimeState>>,
+        cmd_tx: SyncCommandSender,
+        show_gui: Arc<AtomicBool>,
+        open_about: Arc<AtomicBool>,
+        gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+        shutdown: Arc<AtomicBool>,
+    ) {
+        let tray = LinuxTray {
+            mount_path: winfsp_drive,
+            offline_root,
+            config_path,
+            state,
+            cmd_tx,
+            show_gui,
+            open_about,
+            gui_ctx,
+            shutdown: shutdown.clone(),
+            icon: embedded_argb_icon(),
+        };
+        match tray.spawn() {
+            Ok(handle) => {
+                info!("Linux StatusNotifierItem (ksni 0.3) system tray initialized.");
+                std::thread::spawn(move || {
+                    while !shutdown.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        handle.update(|_| {});
+                    }
+                    handle.shutdown();
+                });
+            }
+            Err(e) => {
+                warn!("Linux system tray unavailable (no StatusNotifierWatcher): {}", e);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use imp::{notify_existing_instance_to_show, open_path_in_shell, run_tray_thread};
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod imp {
+    use crate::scheduler::{RuntimeState, SyncCommandSender};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    pub fn notify_existing_instance_to_show() {}
+
+    pub fn open_path_in_shell(path: &str) {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = Command::new(opener)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_tray_thread(
+        _cfapi_path: String,
+        _winfsp_drive: String,
+        _offline_root: String,
+        _config_path: String,
+        _state: Arc<Mutex<RuntimeState>>,
+        _cmd_tx: SyncCommandSender,
+        _show_gui: Arc<AtomicBool>,
+        _open_about: Arc<AtomicBool>,
+        _gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+        _shutdown: Arc<AtomicBool>,
+    ) {
+        // GUI window is the primary interface on macOS/other Unix targets.
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub use imp::{notify_existing_instance_to_show, open_path_in_shell, run_tray_thread};

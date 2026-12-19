@@ -213,7 +213,14 @@ pub struct ThermalConfig {
 }
 
 fn default_shared_thermal_path() -> String {
-    r"C:\ProgramData\CloudStream\thermal.json".to_string()
+    #[cfg(windows)]
+    {
+        r"C:\ProgramData\CloudStream\thermal.json".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "/tmp/cloudstream_thermal.json".to_string()
+    }
 }
 fn default_history_sample_secs() -> u64 {
     5
@@ -319,6 +326,24 @@ pub struct BisyncTier {
     pub folders: Vec<String>,
 }
 
+/// Cross-platform per-user local data directory for logs, Smart Sync state, and bisync workdir.
+/// - Windows: `%LOCALAPPDATA%\CloudStream`
+/// - Linux:   `~/.local/share/CloudStream`
+/// - macOS:   `~/Library/Application Support/CloudStream`
+pub fn app_local_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_app).join("CloudStream");
+        }
+    }
+    if let Some(dirs) = BaseDirs::new() {
+        dirs.data_local_dir().join("CloudStream")
+    } else {
+        PathBuf::from(".cloudstream")
+    }
+}
+
 impl AppConfig {
     pub fn default_config_path() -> PathBuf {
         if let Some(dirs) = BaseDirs::new() {
@@ -328,24 +353,94 @@ impl AppConfig {
         }
     }
 
-    /// Generates clean, generic default configuration for any Windows user.
+    /// Generates clean, generic default configuration for Windows, Linux, or macOS.
     pub fn default_for_current_user() -> Self {
-        let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\User".into());
-        let local_app = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| format!(r"{}\AppData\Local", user_profile));
-        let roaming_app = std::env::var("APPDATA")
-            .unwrap_or_else(|_| format!(r"{}\AppData\Roaming", user_profile));
+        #[cfg(windows)]
+        let (rclone_bin, rclone_conf, cfapi_enabled, cfapi_root, mount_target, net_mode, cache_dir, offline_root) = {
+            let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\User".into());
+            let local_app = std::env::var("LOCALAPPDATA")
+                .unwrap_or_else(|_| format!(r"{}\AppData\Local", user_profile));
+            let roaming_app = std::env::var("APPDATA")
+                .unwrap_or_else(|_| format!(r"{}\AppData\Roaming", user_profile));
+            (
+                r"C:\Program Files\rclone\rclone.exe".to_string(),
+                format!(r"{}\rclone\rclone.conf", roaming_app),
+                true,
+                format!(r"{}\CloudStream", user_profile),
+                "O:".to_string(),
+                true,
+                format!(r"{}\rclone\cache", local_app),
+                format!(r"{}\CloudStream_Offline", user_profile),
+            )
+        };
+
+        #[cfg(target_os = "linux")]
+        let (rclone_bin, rclone_conf, cfapi_enabled, cfapi_root, mount_target, net_mode, cache_dir, offline_root) = {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".into());
+            let bin = if Path::new("/usr/bin/rclone").exists() {
+                "/usr/bin/rclone".to_string()
+            } else {
+                "rclone".to_string()
+            };
+            (
+                bin,
+                format!("{}/.config/rclone/rclone.conf", home),
+                false,
+                format!("{}/CloudStream", home),
+                format!("{}/CloudStream", home),
+                false,
+                format!("{}/.cache/rclone", home),
+                format!("{}/CloudStream_Offline", home),
+            )
+        };
+
+        #[cfg(target_os = "macos")]
+        let (rclone_bin, rclone_conf, cfapi_enabled, cfapi_root, mount_target, net_mode, cache_dir, offline_root) = {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/user".into());
+            let bin = if Path::new("/opt/homebrew/bin/rclone").exists() {
+                "/opt/homebrew/bin/rclone".to_string()
+            } else if Path::new("/usr/local/bin/rclone").exists() {
+                "/usr/local/bin/rclone".to_string()
+            } else {
+                "rclone".to_string()
+            };
+            (
+                bin,
+                format!("{}/.config/rclone/rclone.conf", home),
+                false,
+                format!("{}/CloudStream", home),
+                format!("{}/CloudStream", home),
+                false,
+                format!("{}/Library/Caches/rclone", home),
+                format!("{}/CloudStream_Offline", home),
+            )
+        };
+
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let (rclone_bin, rclone_conf, cfapi_enabled, cfapi_root, mount_target, net_mode, cache_dir, offline_root) = {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            (
+                "rclone".to_string(),
+                format!("{}/.config/rclone/rclone.conf", home),
+                false,
+                format!("{}/CloudStream", home),
+                format!("{}/CloudStream", home),
+                false,
+                format!("{}/.cache/rclone", home),
+                format!("{}/CloudStream_Offline", home),
+            )
+        };
 
         Self {
             rclone: RcloneConfig {
-                binary_path: r"C:\Program Files\rclone\rclone.exe".to_string(),
-                config_path: format!(r"{}\rclone\rclone.conf", roaming_app),
+                binary_path: rclone_bin,
+                config_path: rclone_conf,
                 remote_name: "onedrive".to_string(),
                 rcd_port: 55721,
             },
             cfapi: CfApiConfig {
-                enabled: true,
-                sync_root_path: format!(r"{}\CloudStream", user_profile),
+                enabled: cfapi_enabled,
+                sync_root_path: cfapi_root,
                 display_name: "CloudStream".to_string(),
                 provider_name: "CloudStream.SyncProvider".to_string(),
                 chunk_size_bytes: 1024 * 1024, // 1 MiB
@@ -355,14 +450,14 @@ impl AppConfig {
             },
             winfsp: WinFspConfig {
                 enabled: true,
-                drive_letter: "O:".to_string(),
+                drive_letter: mount_target,
                 volume_name: "CloudStream".to_string(),
-                network_mode: true,
+                network_mode: net_mode,
                 vfs_cache_max_size: "1G".to_string(),
                 vfs_cache_max_age: "1h".to_string(),
                 vfs_read_chunk_size: "16M".to_string(),
                 vfs_read_chunk_size_limit: "64M".to_string(),
-                cache_dir: format!(r"{}\rclone\cache", local_app),
+                cache_dir,
             },
             performance: PerformanceConfig::default(),
             thermal: ThermalConfig {
@@ -379,7 +474,7 @@ impl AppConfig {
             smart_sync: SmartSyncConfig::default(),
             bisync: BisyncConfig {
                 enabled: true,
-                offline_root: format!(r"{}\CloudStream_Offline", user_profile),
+                offline_root,
                 bwlimit: "40M".to_string(),
                 transfers: 2,
                 ignore_patterns: vec![

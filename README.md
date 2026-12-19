@@ -1,9 +1,9 @@
 # CloudStream
 
-**A lightweight, zero-bloat Rust cloud streaming & Smart Sync engine for Windows 10/11 — powered by unmodified `rclone`, Windows Cloud Files API (`CldFlt`), WinFsp, and a universal SSD Thermal Guard.**
+**A lightweight, zero-bloat cross-platform Rust cloud streaming & Smart Sync engine for Windows, Linux, and macOS — powered by unmodified `rclone`, native OS mounts (Windows CFAPI/WinFsp, Linux FUSE3, macOS NFS/macFUSE), and a universal SSD Thermal Guard.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
+[![Platforms: Windows | Linux | macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-0078D6.svg)](#requirements)
 [![Built with Rust](https://img.shields.io/badge/rust-2021-orange.svg)](#building-from-source)
 [![User Guide](https://img.shields.io/badge/docs-User%20Guide-10b981.svg)](docs/USER_GUIDE.md)
 
@@ -19,16 +19,17 @@
 
 Official desktop cloud sync clients (like Microsoft OneDrive) can consume **2+ GB of RAM**, burn continuous background CPU, and grind laptop SSDs with thousands of IOPS when indexing large cloud libraries (hundreds of thousands of files) — causing thermal throttling, shortened SSD lifespan, and even `0x7A` (`KERNEL_DATA_INPAGE_ERROR`) crashes on aging NVMe controllers.
 
-**CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native Windows integration layer in a single lightweight Rust binary:
+**CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native OS integration layer in a single lightweight Rust binary for **Windows, Linux, and macOS**:
 
-- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 6-tab desktop app (*Overview, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs, About & Links*) that minimizes quietly to the system tray at **0% CPU/GPU**
+- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 6-tab desktop app (*Overview, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs, About & Links*) with **true 0.0% idle CPU & ~22 MB RAM** when minimized to the tray
 - **Optional Live Temp & Throughput History Graph (OFF by default)** — plots SSD Controller/NAND temperatures alongside live Read/Write MB/s using a ~34 KB in-RAM ring buffer and **0 extra disk I/O**, with CSV export
-- **~50–70 MB total RAM** (vs 2+ GB) and **0% idle CPU / 0 idle disk IOPS**
-- **Native Windows Cloud Files API (`CldFlt`)** Explorer placeholders + lazy recursive folder population + on-demand chunked streaming + native `Pin` (*Always keep on this device*) / `Unpin` (*Free up space*)
-- **Integrated WinFsp Virtual Drive (`O:\`)** in `--network-mode` with strict cache caps (prevents Windows Search Indexer & Defender from crawling cold archives)
-- **Smart Sync (Adaptive Tiers)** — passively watches your offline folders via kernel `ReadDirectoryChangesW` (0% idle CPU, 0 disk scanning), instantly promoting actively edited folders to **Tier 0 (5 min)** while cooling untouched folders down to **Tier 3 (12 hr)**
-- **Decoupled Performance & Universal SSD Thermal Guard** — lets your SSD run at full speed while cool, and automatically soft-throttles or pauses background sync *only* if your SSD approaches unsafe temperatures
-- **Native Win32 System Tray** — OneDrive-style timed pause (`2h / 8h / 24h / Indefinite`), `Sync Immediately`, live SSD temperature readout, mode toggles, About/website shortcuts, and self-contained Windows login startup
+- **Native On-Demand Streaming on Every OS:**
+  - **Windows:** Native **Cloud Files API (`CldFlt`)** Explorer placeholders + `Pin`/`Unpin` + **WinFsp Virtual Drive (`O:\`)** (`--network-mode`)
+  - **Linux:** Native **FUSE3** mount (`~/CloudStream`) — zero extra driver installs required
+  - **macOS:** Built-in **`rclone nfsmount`** (no kext/SIP drama) or optional **macFUSE**
+- **Smart Sync (Adaptive Tiers)** — passively watches your offline folders via OS kernel events (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `FSEvents` on macOS — **0% idle CPU, 0 disk scanning**), instantly promoting actively edited folders to **Tier 0 (5 min)** while cooling untouched folders down to **Tier 3 (12 hr)**
+- **Decoupled Performance & Universal SSD Thermal Guard** — lets your SSD run at full speed while cool, and automatically soft-throttles or pauses background sync *only* if your SSD approaches unsafe temperatures (**rootless `/sys/class/hwmon` + `/proc/diskstats` on Linux**, NVMe SMART / Windows Storage Temp on Windows, optional `smartctl` on macOS)
+- **Native System Tray** — Win32 tray on Windows & pure-Rust D-Bus StatusNotifierItem (`ksni`) on Linux; left-click opens the dashboard, hover displays live temps + throughput + profile settings, right-click gives OneDrive-style timed pause (`2h / 8h / 24h / Indefinite`), `Sync Immediately`, mode toggles, and auto-start (`HKCU\Run` / XDG `.desktop` / macOS `LaunchAgent`)
 
 ---
 
@@ -115,23 +116,34 @@ Different SSD brands expose temperatures differently (for example, Samsung NVMe 
 
 ## Requirements
 
-- **Windows 10 (1903+) or Windows 11** (64-bit)
-- **Official [`rclone`](https://rclone.org/downloads/)** installed (default path: `C:\Program Files\rclone\rclone.exe`) with at least one configured remote (`rclone config`)
-- **Optional (for `O:\` virtual drive mode):** [`WinFsp`](https://winfsp.dev/) runtime (`winget install WinFsp.WinFsp`)
+- **Official [`rclone`](https://rclone.org/downloads/)** installed with at least one configured remote (`rclone config`)
+- **Windows 10 (1903+) / Windows 11 (64-bit):** Optional [`WinFsp`](https://winfsp.dev/) runtime (`winget install WinFsp.WinFsp`) for `O:\` virtual drive mode
+- **Linux (`x86_64` / `aarch64`):** Built-in `fuse3` (`fusermount3`) for on-demand mounts; works on both X11 and Wayland; rootless SSD thermal/throughput telemetry via `/sys/class/hwmon` & `/proc/diskstats`
+- **macOS (`arm64` / `x86_64`):** Uses built-in `rclone nfsmount` out of the box (or optional `macFUSE`); optional `smartmontools` for SSD temperature readings
 
 ---
 
-## Building from Source
+## Installing & Building from Source
 
-Requires the Rust stable MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`) and Visual Studio C++ Build Tools:
+### Pre-Built Binaries (Windows & Linux)
+Download the latest release binary from **[GitHub Releases](https://github.com/rahulraj80/CloudStream/releases)**:
+- `cloudstream-v0.4.0-windows-x64.exe` — Windows 10/11 (x64)
+- `cloudstream-v0.4.0-linux-x64` — Linux (Intel/AMD 64-bit)
+- `cloudstream-v0.4.0-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
 
-```powershell
+### Install or Build via Cargo (Windows, Linux & macOS)
+
+```bash
+# Install directly from GitHub on any platform (requires Rust stable toolchain):
+cargo install --git https://github.com/rahulraj80/CloudStream
+
+# Or clone and build locally:
 git clone https://github.com/rahulraj80/CloudStream.git
 cd CloudStream
 cargo build --release
 ```
 
-The single self-contained executable is output at `target\release\cloudstream.exe`.
+The single self-contained executable is output at `target/release/cloudstream` (`target\release\cloudstream.exe` on Windows).
 
 ---
 

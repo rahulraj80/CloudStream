@@ -71,6 +71,41 @@ pub struct CloudStreamGui {
     toast_msg: Option<String>,
 }
 
+fn platform_badge_label() -> String {
+    let os = match std::env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!("{} {}", os, arch)
+}
+
+fn format_mount_open_path(drive_or_mount: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("{}\\", drive_or_mount.trim_end_matches('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        drive_or_mount.to_string()
+    }
+}
+
+fn export_csv_dir() -> PathBuf {
+    if let Some(ud) = directories::UserDirs::new() {
+        if let Some(desk) = ud.desktop_dir() {
+            return desk.to_path_buf();
+        }
+        return ud.home_dir().to_path_buf();
+    }
+    PathBuf::from(".")
+}
+
 fn detect_rclone_version(binary_path: &str) -> String {
     let mut cmd = Command::new(binary_path);
     cmd.arg("version");
@@ -97,6 +132,7 @@ pub fn launch_gui(
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
     open_about: Arc<AtomicBool>,
+    gui_ctx: Arc<Mutex<Option<egui::Context>>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let icon_rgba = include_bytes!("../assets/cloudstream_64.rgba").to_vec();
@@ -122,12 +158,21 @@ pub fn launch_gui(
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx);
+            if let Ok(mut g) = gui_ctx.lock() {
+                *g = Some(cc.egui_ctx.clone());
+            }
             let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
             let logo_tex = cc.egui_ctx.load_texture(
                 "cloudstream_logo",
                 logo_img,
                 egui::TextureOptions::LINEAR,
             );
+            let initial_tab = if open_about.swap(false, Ordering::Relaxed) {
+                Tab::About
+            } else {
+                Tab::Dashboard
+            };
+            show_gui.store(false, Ordering::Relaxed);
             Ok(Box::new(CloudStreamGui {
                 cfg,
                 cfg_path,
@@ -139,7 +184,7 @@ pub fn launch_gui(
                 shutdown,
                 logo_tex,
                 rclone_version,
-                tab: Tab::Dashboard,
+                tab: initial_tab,
                 window_hidden: false,
                 new_folder_input: String::new(),
                 new_folder_tier: 0,
@@ -205,27 +250,30 @@ impl eframe::App for CloudStreamGui {
             return;
         }
 
-        // 2. Intercept window 'X' close -> minimize quietly to System Tray (0% GPU/CPU)
+        // 2. Intercept window 'X' close -> hide quietly to System Tray (0% CPU/GPU: no repaint timer!)
         if ctx.input(|i| i.viewport().close_requested()) && !self.shutdown.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.window_hidden = true;
         }
 
-        // 3. Re-show & focus if user clicked Tray icon, "Open Dashboard", or "About CloudStream..."
+        // 3. Re-show & focus immediately when Tray icon is left-clicked or "Open Dashboard" / "About" is chosen
         if self.open_about.swap(false, Ordering::Relaxed) {
             self.tab = Tab::About;
         }
         if self.show_gui.swap(false, Ordering::Relaxed) {
             self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        // Low-overhead refresh: every 800ms if hidden (only checks show_gui/shutdown flag, zero draw),
-        // or every 2s while visible to update live SSD temps and sync status smoothly.
+        // CRITICAL ZERO-CPU GUARD: When hidden in the System Tray, DO NOT schedule
+        // `request_repaint_after(...)`! On Windows/OpenGL, hidden repaint timers spin winit
+        // without VSync at 100% CPU. Instead, `tray.rs` calls `egui_ctx.request_repaint()`
+        // purely on demand when the user clicks the tray icon or exits.
         if self.window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(800));
             return;
         }
         ctx.request_repaint_after(Duration::from_secs(2));
@@ -320,6 +368,7 @@ impl eframe::App for CloudStreamGui {
                         )
                         .clicked()
                     {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         self.window_hidden = true;
                     }
@@ -572,31 +621,54 @@ impl CloudStreamGui {
             ui.label(RichText::new("Cloud Engines & Quick Access").size(15.0).strong());
             ui.add_space(10.0);
             ui.columns(3, |cols| {
+                let engine = winfsp::mount_engine_name();
                 cols[0].vertical(|ui| {
+                    let mount_pill = if st.winfsp_mounted {
+                        format!("{} Mount: ONLINE", engine)
+                    } else {
+                        format!("{} Mount: STANDBY", engine)
+                    };
                     pill(
                         ui,
-                        if st.winfsp_mounted { "WinFsp Drive: ONLINE" } else { "WinFsp Drive: STANDBY" },
+                        &mount_pill,
                         if st.winfsp_mounted { ACCENT_EMERALD } else { ACCENT_AMBER },
                     );
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("{}  (Cache cap {})", cfg.winfsp.drive_letter, cfg.winfsp.vfs_cache_max_size)).size(12.0).color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  (Cache cap {})",
+                            cfg.winfsp.drive_letter, cfg.winfsp.vfs_cache_max_size
+                        ))
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
                     ui.add_space(6.0);
-                    if ui.button(format!("Open {} Drive", cfg.winfsp.drive_letter)).clicked() {
-                        open_path_in_shell(&format!("{}\\", cfg.winfsp.drive_letter.trim_end_matches('\\')));
+                    if ui.button(format!("Open {}", cfg.winfsp.drive_letter)).clicked() {
+                        open_path_in_shell(&format_mount_open_path(&cfg.winfsp.drive_letter));
                     }
                 });
 
                 cols[1].vertical(|ui| {
-                    pill(
-                        ui,
-                        if st.cfapi_connected { "CFAPI Sync Root: ONLINE" } else { "CFAPI Sync Root: STANDBY" },
-                        if st.cfapi_connected { ACCENT_EMERALD } else { ACCENT_AMBER },
-                    );
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&cfg.cfapi.sync_root_path).size(11.5).color(TEXT_MUTED));
-                    ui.add_space(6.0);
-                    if ui.button("Open CFAPI Folder").clicked() {
-                        open_path_in_shell(&cfg.cfapi.sync_root_path);
+                    if cfg!(windows) {
+                        pill(
+                            ui,
+                            if st.cfapi_connected { "CFAPI Sync Root: ONLINE" } else { "CFAPI Sync Root: STANDBY" },
+                            if st.cfapi_connected { ACCENT_EMERALD } else { ACCENT_AMBER },
+                        );
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&cfg.cfapi.sync_root_path).size(11.5).color(TEXT_MUTED));
+                        ui.add_space(6.0);
+                        if ui.button("Open CFAPI Folder").clicked() {
+                            open_path_in_shell(&cfg.cfapi.sync_root_path);
+                        }
+                    } else {
+                        pill(ui, "Native OS Mount Mode", ACCENT_CYAN);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("On-demand streaming runs directly via native FUSE/NFS mount.")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
                     }
                 });
 
@@ -667,11 +739,10 @@ impl CloudStreamGui {
                     self.state.lock().unwrap().history.clear();
                 }
                 if ui.button("Export CSV").clicked() {
-                    let out_path = PathBuf::from(
-                        std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()),
-                    )
-                    .join("Desktop")
-                    .join(format!("cloudstream_telemetry_{}.csv", Local::now().format("%Y%m%d_%H%M%S")));
+                    let out_path = export_csv_dir().join(format!(
+                        "cloudstream_telemetry_{}.csv",
+                        Local::now().format("%Y%m%d_%H%M%S")
+                    ));
                     let mut csv = String::from("timestamp_local,composite_c,peak_controller_c,read_mb_s,write_mb_s\n");
                     for s in &samples {
                         csv.push_str(&format!(
@@ -974,7 +1045,7 @@ impl CloudStreamGui {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let mut auto_start = startup_cmd.is_some();
-                if ui.checkbox(&mut auto_start, "Start CloudStream automatically when Windows starts").changed() {
+                if ui.checkbox(&mut auto_start, "Start CloudStream automatically on login").changed() {
                     if auto_start {
                         match startup::enable_startup() {
                             Ok(c) => self.toast_msg = Some(format!("Startup enabled: {}", c)),
@@ -993,7 +1064,15 @@ impl CloudStreamGui {
             ui.add_space(8.0);
             ui.label(RichText::new(format!("rclone binary : {}", cfg.rclone.binary_path)).size(12.0).color(TEXT_MUTED));
             ui.label(RichText::new(format!("rclone.conf   : {}", cfg.rclone.config_path)).size(12.0).color(TEXT_MUTED));
-            ui.label(RichText::new(format!("WinFsp runtime: installed={}", winfsp::is_winfsp_installed())).size(12.0).color(TEXT_MUTED));
+            ui.label(
+                RichText::new(format!(
+                    "{} runtime: available={}",
+                    winfsp::mount_engine_name(),
+                    winfsp::is_winfsp_installed()
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
             ui.label(RichText::new(format!("Config file   : {}", self.cfg_path.display())).size(12.0).color(TEXT_MUTED));
         });
 
@@ -1045,11 +1124,11 @@ impl CloudStreamGui {
                         ui.add_space(8.0);
                         pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), ACCENT_CYAN);
                         pill(ui, "Apache-2.0", ACCENT_EMERALD);
-                        pill(ui, "Windows x64", ACCENT_VIOLET);
+                        pill(ui, &platform_badge_label(), ACCENT_VIOLET);
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Lightweight, zero-bloat Rust cloud streaming, Smart Sync, and universal SSD Thermal Guard for Windows 10/11.")
+                        RichText::new("Lightweight, zero-bloat Rust cloud streaming, Smart Sync, and universal SSD Thermal Guard for Windows, Linux & macOS.")
                             .size(13.0)
                             .color(TEXT_MUTED),
                     );
@@ -1193,11 +1272,8 @@ impl CloudStreamGui {
 
                         ui.label(RichText::new("Platform").size(12.0).color(TEXT_MUTED));
                         ui.label(
-                            RichText::new(format!(
-                                "Windows ({})",
-                                std::env::consts::ARCH
-                            ))
-                            .size(12.0),
+                            RichText::new(platform_badge_label())
+                                .size(12.0),
                         );
                         ui.end_row();
 
@@ -1205,9 +1281,13 @@ impl CloudStreamGui {
                         ui.label(RichText::new(&self.rclone_version).size(12.0));
                         ui.end_row();
 
-                        ui.label(RichText::new("WinFsp Runtime").size(12.0).color(TEXT_MUTED));
                         ui.label(
-                            RichText::new(if winfsp_ok { "Installed" } else { "Not installed" })
+                            RichText::new(format!("{} Runtime", winfsp::mount_engine_name()))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(if winfsp_ok { "Available" } else { "Not detected" })
                                 .size(12.0)
                                 .color(if winfsp_ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
                         );
