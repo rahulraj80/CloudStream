@@ -10,23 +10,27 @@ use tracing::{error, info, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS};
 use windows::Win32::Storage::CloudFilters::{
-    CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder, CfDisconnectSyncRoot,
-    CfExecute, CfHydratePlaceholder, CfRegisterSyncRoot, CfSetPinState, CfUnregisterSyncRoot,
-    CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
-    CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
-    CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE, CF_CONNECTION_KEY,
+    CfCloseHandle, CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder,
+    CfDisconnectSyncRoot, CfExecute, CfHydratePlaceholder, CfOpenFileWithOplock,
+    CfRegisterSyncRoot, CfSetPinState, CfUnregisterSyncRoot, CF_CALLBACK_INFO,
+    CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
+    CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+    CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY,
     CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-    CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HYDRATION_POLICY,
-    CF_HYDRATION_POLICY_MODIFIER_NONE, CF_HYDRATION_POLICY_PARTIAL, CF_HYDRATION_POLICY_PRIMARY,
-    CF_HYDRATE_FLAG_NONE, CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE, CF_OPERATION_INFO,
-    CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_6,
+    CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_BACKGROUND, CF_FS_METADATA, CF_HYDRATION_POLICY,
+    CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED, CF_HYDRATION_POLICY_PARTIAL,
+    CF_HYDRATION_POLICY_PRIMARY, CF_HYDRATE_FLAG_NONE,
+    CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE, CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+    CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
+    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_PARAMETERS_0_6,
     CF_OPERATION_PARAMETERS_0_7, CF_OPERATION_TRANSFER_DATA_FLAGS,
     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
-    CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE_PINNED,
-    CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-    CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
-    CF_POPULATION_POLICY_PRIMARY, CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE,
-    CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+    CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_OPERATION_TYPE_TRANSFER_DATA,
+    CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED,
+    CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO, CF_POPULATION_POLICY,
+    CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY_PRIMARY,
+    CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_PIN_FLAG_NONE,
+    CF_SET_PIN_FLAG_RECURSE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
@@ -92,7 +96,7 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
         StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
         Hydration: CF_HYDRATION_POLICY {
             Primary: CF_HYDRATION_POLICY_PRIMARY(CF_HYDRATION_POLICY_PARTIAL.0),
-            Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+            Modifier: CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
         },
         Population: CF_POPULATION_POLICY {
             Primary: CF_POPULATION_POLICY_PRIMARY(CF_POPULATION_POLICY_FULL.0),
@@ -215,6 +219,9 @@ pub async fn populate_directory(
 /// Native Windows Cloud Files API Pin / Unpin (mirrors right-click "Always keep on this device" / "Free up space").
 pub fn set_pin_state(file_path: &Path, pin: bool) -> Result<()> {
     let path_w = to_wide_null(&file_path.to_string_lossy());
+    let is_dir = file_path.is_dir();
+
+    // 1. Update CFAPI pin state first and close the attribute handle before hydrating/dehydrating.
     let handle: HANDLE = unsafe {
         CreateFileW(
             PCWSTR(path_w.as_ptr()),
@@ -233,21 +240,70 @@ pub fn set_pin_state(file_path: &Path, pin: bool) -> Result<()> {
     } else {
         CF_PIN_STATE_UNPINNED
     };
+    let pin_flags = if is_dir {
+        CF_SET_PIN_FLAG_RECURSE
+    } else {
+        CF_SET_PIN_FLAG_NONE
+    };
 
-    let res = unsafe {
-        let r = CfSetPinState(handle, state, CF_SET_PIN_FLAG_NONE, None);
-        if r.is_ok() {
-            if pin {
-                let _ = CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, None);
-            } else {
-                let _ = CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None);
-            }
-        }
+    let pin_res = unsafe {
+        let r = CfSetPinState(handle, state, pin_flags, None);
         let _ = CloseHandle(handle);
         r
     };
+    pin_res.map_err(|e| anyhow!("CfSetPinState failed for {}: {}", file_path.display(), e))?;
 
-    res.map_err(|e| anyhow!("CfSetPinState failed for {}: {}", file_path.display(), e))?;
+    // 2. For individual files, trigger hydration (pin) or background oplock-safe dehydration (unpin).
+    if !is_dir {
+        if pin {
+            if let Ok(h) = unsafe {
+                CreateFileW(
+                    PCWSTR(path_w.as_ptr()),
+                    (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    HANDLE::default(),
+                )
+            } {
+                if let Err(e) = unsafe { CfHydratePlaceholder(h, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
+                {
+                    warn!("CfHydratePlaceholder note for {}: {}", file_path.display(), e);
+                }
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        } else {
+            match unsafe {
+                CfOpenFileWithOplock(PCWSTR(path_w.as_ptr()), CF_OPEN_FILE_FLAG_WRITE_ACCESS)
+            } {
+                Ok(h) => {
+                    if let Err(e) = unsafe {
+                        CfDehydratePlaceholder(h, 0, -1, CF_DEHYDRATE_FLAG_BACKGROUND, None)
+                    } {
+                        warn!(
+                            "CfDehydratePlaceholder note for {} (pin state is already UNPINNED): {}",
+                            file_path.display(),
+                            e
+                        );
+                    }
+                    unsafe {
+                        CfCloseHandle(h);
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "CfOpenFileWithOplock skipped immediate dehydrate for {} (pin state is UNPINNED): {}",
+                        file_path.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+
     info!("Set CFAPI pin={} on {}", pin, file_path.display());
     Ok(())
 }
@@ -299,6 +355,10 @@ impl CfApiConnection {
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
                 Callback: Some(on_cancel_fetch_data),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+                Callback: Some(on_notify_dehydrate),
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NONE,
@@ -641,4 +701,41 @@ unsafe extern "system" fn on_cancel_fetch_data(
     _callback_params: *const CF_CALLBACK_PARAMETERS,
 ) {
     warn!("CFAPI FETCH_DATA cancelled by caller.");
+}
+
+/// Kernel callback invoked by `CldFlt.sys` when a hydrated placeholder is being dehydrated ("Free up space").
+/// Acknowledges dehydration immediately so `cloudstream unpin` and Explorer "Free up space" never hang.
+unsafe extern "system" fn on_notify_dehydrate(
+    callback_info: *const CF_CALLBACK_INFO,
+    _callback_params: *const CF_CALLBACK_PARAMETERS,
+) {
+    if callback_info.is_null() {
+        return;
+    }
+    let info_ref = &*callback_info;
+    let op_info = CF_OPERATION_INFO {
+        StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
+        Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
+        ConnectionKey: info_ref.ConnectionKey,
+        TransferKey: info_ref.TransferKey,
+        CorrelationVector: std::ptr::null(),
+        SyncStatus: std::ptr::null(),
+        RequestKey: info_ref.RequestKey,
+    };
+    let mut op_params = CF_OPERATION_PARAMETERS {
+        ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+        Anonymous: CF_OPERATION_PARAMETERS_0 {
+            AckDehydrate: CF_OPERATION_PARAMETERS_0_1 {
+                Flags: CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
+                CompletionStatus: NTSTATUS(0), // STATUS_SUCCESS
+                FileIdentity: std::ptr::null(),
+                FileIdentityLength: 0,
+            },
+        },
+    };
+    if let Err(e) = CfExecute(&op_info, &mut op_params) {
+        error!("CfExecute ACK_DEHYDRATE failed: {}", e);
+    } else {
+        info!("CFAPI ACK_DEHYDRATE succeeded.");
+    }
 }

@@ -69,6 +69,8 @@ const CMD_OPEN_CFAPI: usize = 1601;
 const CMD_OPEN_WINFSP: usize = 1602;
 const CMD_OPEN_OFFLINE: usize = 1603;
 const CMD_OPEN_CONFIG: usize = 1604;
+const CMD_OPEN_ABOUT: usize = 1605;
+const CMD_OPEN_WEBSITE: usize = 1606;
 const CMD_EXIT: usize = 1699;
 
 struct TrayContext {
@@ -79,6 +81,7 @@ struct TrayContext {
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
+    open_about: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -127,6 +130,7 @@ pub fn run_tray_thread(
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
+    open_about: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || unsafe {
@@ -138,6 +142,7 @@ pub fn run_tray_thread(
             state,
             cmd_tx,
             show_gui,
+            open_about,
             shutdown,
         });
 
@@ -355,12 +360,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let o2 = to_wide("Open Virtual Drive (WinFsp O:)");
     let o3 = to_wide("Open Offline Folder");
     let o4 = to_wide("Open Config (cloudstream.toml)");
+    let o_about = to_wide("About CloudStream...");
+    let o_web = to_wide("Project Website (GitHub)");
     let o5 = to_wide("Exit CloudStream");
 
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CFAPI, PCWSTR(o1.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_WINFSP, PCWSTR(o2.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_OFFLINE, PCWSTR(o3.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, PCWSTR(o4.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_ABOUT, PCWSTR(o_about.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_WEBSITE, PCWSTR(o_web.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(o5.as_ptr()));
 
@@ -489,6 +499,11 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
         CMD_OPEN_WINFSP => open_path_in_shell(&format!("{}\\", ctx.winfsp_drive.trim_end_matches('\\'))),
         CMD_OPEN_OFFLINE => open_path_in_shell(&ctx.offline_root),
         CMD_OPEN_CONFIG => open_path_in_shell(&ctx.config_path),
+        CMD_OPEN_ABOUT => {
+            ctx.open_about.store(true, Ordering::Relaxed);
+            ctx.show_gui.store(true, Ordering::Relaxed);
+        }
+        CMD_OPEN_WEBSITE => open_path_in_shell("https://github.com/rahulraj80/CloudStream"),
         CMD_EXIT => {
             ctx.shutdown.store(true, Ordering::Relaxed);
             ctx.show_gui.store(true, Ordering::Relaxed);

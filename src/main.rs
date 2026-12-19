@@ -383,6 +383,7 @@ fn main() -> Result<()> {
             let ledger = Arc::new(Mutex::new(SmartActivityLedger::load_or_init(&cfg)));
             let shutdown = Arc::new(AtomicBool::new(false));
             let show_gui = Arc::new(AtomicBool::new(!minimized));
+            let open_about = Arc::new(AtomicBool::new(false));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
             state
@@ -511,6 +512,7 @@ fn main() -> Result<()> {
                     state.clone(),
                     cmd_tx.clone(),
                     show_gui.clone(),
+                    open_about.clone(),
                     shutdown.clone(),
                 );
             }
@@ -534,6 +536,7 @@ fn main() -> Result<()> {
                     ledger,
                     cmd_tx,
                     show_gui,
+                    open_about,
                     shutdown.clone(),
                 );
                 shutdown.store(true, Ordering::Relaxed);

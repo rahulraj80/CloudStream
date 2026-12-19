@@ -9,15 +9,32 @@ use anyhow::Result;
 use chrono::Local;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const URL_REPO: &str = "https://github.com/rahulraj80/CloudStream";
+const URL_DOCS: &str = "https://github.com/rahulraj80/CloudStream/blob/main/docs/USER_GUIDE.md";
+const URL_RELEASES: &str = "https://github.com/rahulraj80/CloudStream/releases";
+const URL_ISSUES: &str = "https://github.com/rahulraj80/CloudStream/issues";
+const URL_LICENSE: &str = "https://github.com/rahulraj80/CloudStream/blob/main/LICENSE";
+const URL_RCLONE: &str = "https://rclone.org";
+const URL_WINFSP: &str = "https://winfsp.dev";
+const URL_EGUI: &str = "https://www.egui.rs";
+
 // Modern Slate-Dark Palette
-const BG_CANVAS: Color32 = Color32::from_rgb(13, 18, 30);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(17, 24, 39);
-const BG_CARD: Color32 = Color32::from_rgb(24, 34, 52);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 58, 82);
+const BG_CANVAS: Color32 = Color32::from_rgb(11, 17, 30);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(15, 23, 40);
+const BG_CARD: Color32 = Color32::from_rgb(22, 32, 51);
+const BG_NAV_ACTIVE: Color32 = Color32::from_rgb(22, 46, 72);
+const BG_NAV_HOVER: Color32 = Color32::from_rgb(28, 41, 66);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(41, 56, 82);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
@@ -33,6 +50,7 @@ enum Tab {
     SmartSync,
     PerformanceThermal,
     SettingsLogs,
+    About,
 }
 
 pub struct CloudStreamGui {
@@ -42,12 +60,33 @@ pub struct CloudStreamGui {
     ledger: Arc<Mutex<SmartActivityLedger>>,
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
+    open_about: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    logo_tex: egui::TextureHandle,
+    rclone_version: String,
     tab: Tab,
     window_hidden: bool,
     new_folder_input: String,
     new_folder_tier: usize,
     toast_msg: Option<String>,
+}
+
+fn detect_rclone_version(binary_path: &str) -> String {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("version");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            txt.lines()
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Detected".into())
+        }
+        _ => "Not detected".into(),
+    }
 }
 
 pub fn launch_gui(
@@ -57,21 +96,24 @@ pub fn launch_gui(
     ledger: Arc<Mutex<SmartActivityLedger>>,
     cmd_tx: SyncCommandSender,
     show_gui: Arc<AtomicBool>,
+    open_about: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let icon_rgba = include_bytes!("../assets/cloudstream_64.rgba").to_vec();
     let icon_data = Arc::new(egui::IconData {
-        rgba: icon_rgba,
+        rgba: icon_rgba.clone(),
         width: 64,
         height: 64,
     });
+    let rclone_bin = cfg.lock().unwrap().rclone.binary_path.clone();
+    let rclone_version = detect_rclone_version(&rclone_bin);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("CloudStream v{}", env!("CARGO_PKG_VERSION")))
             .with_icon(icon_data)
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([780.0, 520.0]),
+            .with_inner_size([980.0, 650.0])
+            .with_min_inner_size([820.0, 540.0]),
         ..Default::default()
     };
 
@@ -80,6 +122,12 @@ pub fn launch_gui(
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx);
+            let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
+            let logo_tex = cc.egui_ctx.load_texture(
+                "cloudstream_logo",
+                logo_img,
+                egui::TextureOptions::LINEAR,
+            );
             Ok(Box::new(CloudStreamGui {
                 cfg,
                 cfg_path,
@@ -87,7 +135,10 @@ pub fn launch_gui(
                 ledger,
                 cmd_tx,
                 show_gui,
+                open_about,
                 shutdown,
+                logo_tex,
+                rclone_version,
                 tab: Tab::Dashboard,
                 window_hidden: false,
                 new_folder_input: String::new(),
@@ -100,20 +151,28 @@ pub fn launch_gui(
 }
 
 fn configure_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(11.0, 6.0);
+    ctx.set_style(style);
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_CANVAS;
     visuals.extreme_bg_color = Color32::from_rgb(9, 13, 22);
     visuals.faint_bg_color = BG_CARD;
+    visuals.hyperlink_color = ACCENT_CYAN;
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 62, 89);
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 61);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(47, 63, 92));
+    visuals.widgets.inactive.rounding = Rounding::same(7.0);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 59, 86);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(71, 95, 135));
+    visuals.widgets.hovered.rounding = Rounding::same(7.0);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(28, 78, 128);
+    visuals.widgets.active.rounding = Rounding::same(7.0);
     visuals.selection.bg_fill = Color32::from_rgb(14, 116, 144);
     ctx.set_visuals(visuals);
 }
@@ -153,14 +212,17 @@ impl eframe::App for CloudStreamGui {
             self.window_hidden = true;
         }
 
-        // 3. Re-show & focus if user clicked Tray icon or "Open CloudStream Dashboard"
+        // 3. Re-show & focus if user clicked Tray icon, "Open Dashboard", or "About CloudStream..."
+        if self.open_about.swap(false, Ordering::Relaxed) {
+            self.tab = Tab::About;
+        }
         if self.show_gui.swap(false, Ordering::Relaxed) {
             self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        // Low-overhead refresh: every 1s if hidden (only checks show_gui/shutdown flag, zero draw),
+        // Low-overhead refresh: every 800ms if hidden (only checks show_gui/shutdown flag, zero draw),
         // or every 2s while visible to update live SSD temps and sync status smoothly.
         if self.window_hidden {
             ctx.request_repaint_after(Duration::from_millis(800));
@@ -171,7 +233,7 @@ impl eframe::App for CloudStreamGui {
         // Left Sidebar Navigation
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(210.0)
+            .exact_width(226.0)
             .frame(
                 egui::Frame::none()
                     .fill(BG_SIDEBAR)
@@ -179,55 +241,82 @@ impl eframe::App for CloudStreamGui {
                     .inner_margin(egui::Margin::same(14.0)),
             )
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("CloudStream")
-                        .size(21.0)
-                        .strong()
-                        .color(ACCENT_CYAN),
-                );
-                ui.label(
-                    RichText::new(format!("v{}  •  Rust Native", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(16.0);
+                // Branded Header with Custom App Icon
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.image(egui::load::SizedTexture::new(
+                        self.logo_tex.id(),
+                        Vec2::splat(36.0),
+                    ));
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("CloudStream")
+                                .size(19.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{}  •  Native Engine", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                });
+
+                ui.add_space(14.0);
                 ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 let nav_items = [
-                    (Tab::Dashboard, "Dashboard"),
+                    (Tab::Dashboard, "Overview"),
                     (Tab::Telemetry, "Temp & Throughput"),
                     (Tab::SmartSync, "Smart Sync & Folders"),
                     (Tab::PerformanceThermal, "Speed & Thermal Guard"),
                     (Tab::SettingsLogs, "Settings & Logs"),
+                    (Tab::About, "About & Links"),
                 ];
                 for (t, label) in nav_items {
-                    let selected = self.tab == t;
-                    let fill = if selected {
-                        Color32::from_rgb(24, 52, 78)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let text_col = if selected { ACCENT_CYAN } else { TEXT_PRIMARY };
-                    let btn = egui::Button::new(RichText::new(label).size(14.0).color(text_col))
-                        .fill(fill)
-                        .min_size(Vec2::new(182.0, 34.0))
-                        .rounding(Rounding::same(7.0));
-                    if ui.add(btn).clicked() {
+                    if draw_nav_item(ui, t, label, self.tab == t) {
                         self.tab = t;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
+                    // Subtle Web Links Footer
+                    ui.horizontal(|ui| {
+                        let gh = ui.add(
+                            egui::Label::new(RichText::new("GitHub ↗").size(11.0).color(ACCENT_CYAN))
+                                .sense(Sense::click()),
+                        );
+                        if gh.clicked() {
+                            open_path_in_shell(URL_REPO);
+                        }
+                        gh.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                        ui.label(RichText::new("•").size(11.0).color(TEXT_MUTED));
+
+                        let docs = ui.add(
+                            egui::Label::new(RichText::new("Guide ↗").size(11.0).color(TEXT_MUTED))
+                                .sense(Sense::click()),
+                        );
+                        if docs.clicked() {
+                            open_path_in_shell(URL_DOCS);
+                        }
+                        docs.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                        ui.label(RichText::new("•").size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("Apache-2.0").size(11.0).color(TEXT_MUTED));
+                    });
+
+                    ui.add_space(8.0);
                     if ui
                         .add(
                             egui::Button::new(
                                 RichText::new("Minimize to Tray").size(12.5).color(TEXT_MUTED),
                             )
-                            .min_size(Vec2::new(182.0, 30.0)),
+                            .min_size(Vec2::new(196.0, 30.0)),
                         )
                         .clicked()
                     {
@@ -268,14 +357,14 @@ impl eframe::App for CloudStreamGui {
 
         // Main Content Canvas
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(18.0)))
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(20.0)))
             .show(ctx, |ui| {
                 if let Some(msg) = self.toast_msg.clone() {
                     egui::Frame::none()
                         .fill(Color32::from_rgb(20, 48, 66))
                         .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(msg).color(ACCENT_CYAN).size(12.5));
@@ -295,6 +384,7 @@ impl eframe::App for CloudStreamGui {
                     Tab::SmartSync => self.render_smart_sync(ui),
                     Tab::PerformanceThermal => self.render_perf_thermal(ui),
                     Tab::SettingsLogs => self.render_settings_logs(ui),
+                    Tab::About => self.render_about(ui),
                 });
             });
     }
@@ -601,32 +691,38 @@ impl CloudStreamGui {
             });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let t_txt = latest_r
-                    .as_ref()
-                    .map(|r| r.summary_line())
-                    .unwrap_or_else(|| "SSD Telemetry: N/A (requires elevated thermal-daemon)".into());
-                ui.label(RichText::new(t_txt).size(12.5).color(ACCENT_CYAN));
-                ui.add_space(16.0);
-                ui.label(
-                    RichText::new(format!("Throughput: Read {:.2} MB/s  |  Write {:.2} MB/s  |  Samples: {}", live_r, live_w, samples.len()))
-                        .size(12.5)
-                        .color(TEXT_MUTED),
-                );
-            });
+            let t_txt = latest_r
+                .as_ref()
+                .map(|r| r.summary_line())
+                .unwrap_or_else(|| "SSD Telemetry: N/A (requires elevated thermal-daemon)".into());
+            ui.label(RichText::new(t_txt).size(12.5).color(ACCENT_CYAN));
+            ui.label(
+                RichText::new(format!(
+                    "Live Throughput: Read {:.2} MB/s  •  Write {:.2} MB/s  •  Samples: {}",
+                    live_r,
+                    live_w,
+                    samples.len()
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
         });
 
         ui.add_space(12.0);
 
         // Dual-Panel Vector Chart
         card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Temperature (°C)").strong().color(TEXT_PRIMARY));
                 ui.add_space(12.0);
-                ui.label(RichText::new("━ Peak / Controller").size(12.0).color(ACCENT_AMBER));
-                ui.label(RichText::new("━ NAND / Composite").size(12.0).color(ACCENT_CYAN));
+                ui.label(RichText::new("■ Peak / Controller").size(12.0).color(ACCENT_AMBER));
+                ui.label(RichText::new("■ NAND / Composite").size(12.0).color(ACCENT_CYAN));
                 if let Some((soft, pause, _)) = policy.thresholds() {
-                    ui.label(RichText::new(format!("┄ Soft {}°C / Pause {}°C", soft, pause)).size(12.0).color(ACCENT_CORAL));
+                    ui.label(
+                        RichText::new(format!("■ Soft {}°C / Pause {}°C", soft, pause))
+                            .size(12.0)
+                            .color(ACCENT_CORAL),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -818,7 +914,9 @@ impl CloudStreamGui {
                         self.state.lock().unwrap().performance = p;
                         self.persist_runtime_to_config();
                     }
-                    ui.label(RichText::new(format!("    {}", desc)).size(12.0).color(TEXT_MUTED));
+                    ui.indent(format!("perf_desc_{}", title), |ui| {
+                        ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
+                    });
                     ui.add_space(8.0);
                 }
             });
@@ -840,7 +938,9 @@ impl CloudStreamGui {
                         self.state.lock().unwrap().thermal_policy = pol;
                         self.persist_runtime_to_config();
                     }
-                    ui.label(RichText::new(format!("    {}", desc)).size(12.0).color(TEXT_MUTED));
+                    ui.indent(format!("therm_desc_{}", title), |ui| {
+                        ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
+                    });
                     ui.add_space(8.0);
                 }
             });
@@ -920,6 +1020,357 @@ impl CloudStreamGui {
                 }
             });
         });
+    }
+
+    fn render_about(&mut self, ui: &mut egui::Ui) {
+        let st = self.state.lock().unwrap().clone();
+        let winfsp_ok = winfsp::is_winfsp_installed();
+
+        // Hero Identity Card
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.image(egui::load::SizedTexture::new(
+                    self.logo_tex.id(),
+                    Vec2::splat(64.0),
+                ));
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CloudStream")
+                                .size(24.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(8.0);
+                        pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), ACCENT_CYAN);
+                        pill(ui, "Apache-2.0", ACCENT_EMERALD);
+                        pill(ui, "Windows x64", ACCENT_VIOLET);
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Lightweight, zero-bloat Rust cloud streaming, Smart Sync, and universal SSD Thermal Guard for Windows 10/11.")
+                            .size(13.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Copyright © 2026 Rahul Raj  •  Licensed under the Apache License, Version 2.0")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Official Web Links & Resources
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Official Links & Documentation").size(15.0).strong());
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Open project resources, guides, release downloads, and issue tracking in your default browser.")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("GitHub Repository  ↗")
+                                .strong()
+                                .color(Color32::BLACK),
+                        )
+                        .fill(ACCENT_CYAN)
+                        .min_size(Vec2::new(165.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    open_path_in_shell(URL_REPO);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("User Guide & Docs  ↗").size(13.0))
+                            .min_size(Vec2::new(160.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    open_path_in_shell(URL_DOCS);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Releases & Updates  ↗").size(13.0))
+                            .min_size(Vec2::new(160.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    open_path_in_shell(URL_RELEASES);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Report an Issue  ↗").size(13.0))
+                            .min_size(Vec2::new(145.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    open_path_in_shell(URL_ISSUES);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Apache-2.0 License  ↗").size(13.0))
+                            .min_size(Vec2::new(155.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    open_path_in_shell(URL_LICENSE);
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(URL_REPO)
+                    .monospace()
+                    .size(11.5)
+                    .color(ACCENT_CYAN),
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Two-Column Bottom Row: Environment Diagnostics + Open-Source Credits
+        ui.columns(2, |cols| {
+            card_frame().show(&mut cols[0], |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Environment & Diagnostics").size(15.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Copy Diagnostics").clicked() {
+                            let therm_status = st
+                                .latest_thermal
+                                .as_ref()
+                                .map(|r| r.compact_label())
+                                .unwrap_or_else(|| "Standby / N/A".into());
+                            let diag = format!(
+                                "CloudStream: v{}\nOS/Arch: {} ({})\nrclone: {}\nWinFsp: {}\nSync Mode: {:?}\nPerformance: {}\nThermal Guard: {} ({})\nEngines: rcd={}, WinFsp={}, CFAPI={}",
+                                env!("CARGO_PKG_VERSION"),
+                                std::env::consts::OS,
+                                std::env::consts::ARCH,
+                                self.rclone_version,
+                                if winfsp_ok { "Installed" } else { "Not installed" },
+                                st.sync_mode,
+                                st.performance.label(),
+                                st.thermal_policy.label(),
+                                therm_status,
+                                st.rcd_online,
+                                st.winfsp_mounted,
+                                st.cfapi_connected,
+                            );
+                            ui.ctx().copy_text(diag);
+                            self.toast_msg =
+                                Some("Copied privacy-safe diagnostics summary to clipboard.".into());
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                egui::Grid::new("about_env_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Version").size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(format!("CloudStream v{}", env!("CARGO_PKG_VERSION")))
+                                .size(12.0)
+                                .strong(),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Platform").size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(format!(
+                                "Windows ({})",
+                                std::env::consts::ARCH
+                            ))
+                            .size(12.0),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("rclone Backend").size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(&self.rclone_version).size(12.0));
+                        ui.end_row();
+
+                        ui.label(RichText::new("WinFsp Runtime").size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if winfsp_ok { "Installed" } else { "Not installed" })
+                                .size(12.0)
+                                .color(if winfsp_ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("SSD Telemetry").size(12.0).color(TEXT_MUTED));
+                        let t_lbl = st
+                            .latest_thermal
+                            .as_ref()
+                            .map(|r| format!("Active ({})", r.compact_label()))
+                            .unwrap_or_else(|| "Standby (elevated helper optional)".into());
+                        ui.label(RichText::new(t_lbl).size(12.0));
+                        ui.end_row();
+                    });
+            });
+
+            card_frame().show(&mut cols[1], |ui| {
+                ui.label(RichText::new("Powered By & Credits").size(15.0).strong());
+                ui.add_space(8.0);
+
+                let credits = [
+                    (
+                        "rclone",
+                        "MIT License — Unmodified external cloud transport (70+ providers)",
+                        URL_RCLONE,
+                    ),
+                    (
+                        "WinFsp",
+                        "GPLv3 + FLOSS Exception — Optional runtime virtual drive driver",
+                        URL_WINFSP,
+                    ),
+                    (
+                        "egui / eframe",
+                        "MIT / Apache-2.0 — Native Rust immediate-mode desktop GUI",
+                        URL_EGUI,
+                    ),
+                ];
+
+                for (name, desc, url) in credits {
+                    ui.horizontal(|ui| {
+                        let lbl = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{}  ↗", name))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ACCENT_CYAN),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if lbl.clicked() {
+                            open_path_in_shell(url);
+                        }
+                        lbl.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    });
+                    ui.label(RichText::new(desc).size(11.5).color(TEXT_MUTED));
+                    ui.add_space(6.0);
+                }
+            });
+        });
+    }
+}
+
+/// Custom sidebar navigation button with active cyan left-accent bar and crisp vector icon.
+fn draw_nav_item(ui: &mut egui::Ui, tab: Tab, label: &str, selected: bool) -> bool {
+    let desired = Vec2::new(196.0, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+
+    let bg = if selected {
+        BG_NAV_ACTIVE
+    } else if hovered {
+        BG_NAV_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::same(7.0), bg);
+
+    if selected {
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 7.0),
+        );
+        painter.rect_filled(bar, Rounding::same(2.0), ACCENT_CYAN);
+    }
+
+    let icon_col = if selected { ACCENT_CYAN } else { TEXT_MUTED };
+    let text_col = if selected { TEXT_PRIMARY } else { Color32::from_rgb(203, 213, 225) };
+
+    // Crisp 14x14 vector icon aligned inside the left side of the button
+    let icon_center = Pos2::new(rect.left() + 21.0, rect.center().y);
+    draw_tab_icon(painter, tab, icon_center, icon_col);
+
+    painter.text(
+        Pos2::new(rect.left() + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        text_col,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
+    let st = Stroke::new(1.5_f32, col);
+    match tab {
+        Tab::Dashboard => {
+            // 2x2 grid icon
+            for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {
+                let r = Rect::from_min_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(4.5));
+                painter.rect_stroke(r, Rounding::same(1.0), st);
+            }
+        }
+        Tab::Telemetry => {
+            // Pulse / waveform line
+            let pts = vec![
+                Pos2::new(c.x - 6.5, c.y + 2.0),
+                Pos2::new(c.x - 3.0, c.y + 2.0),
+                Pos2::new(c.x - 1.0, c.y - 4.5),
+                Pos2::new(c.x + 1.5, c.y + 4.5),
+                Pos2::new(c.x + 3.5, c.y - 1.0),
+                Pos2::new(c.x + 6.5, c.y - 1.0),
+            ];
+            painter.add(egui::Shape::line(pts, st));
+        }
+        Tab::SmartSync => {
+            // Two opposing sync arrows
+            painter.line_segment([Pos2::new(c.x - 5.5, c.y - 2.5), Pos2::new(c.x + 5.5, c.y - 2.5)], st);
+            painter.line_segment([Pos2::new(c.x + 2.5, c.y - 5.0), Pos2::new(c.x + 5.5, c.y - 2.5)], st);
+            painter.line_segment([Pos2::new(c.x - 5.5, c.y + 2.5), Pos2::new(c.x + 5.5, c.y + 2.5)], st);
+            painter.line_segment([Pos2::new(c.x - 2.5, c.y + 5.0), Pos2::new(c.x - 5.5, c.y + 2.5)], st);
+        }
+        Tab::PerformanceThermal => {
+            // Shield / gauge silhouette
+            let pts = vec![
+                Pos2::new(c.x, c.y - 6.0),
+                Pos2::new(c.x + 5.5, c.y - 3.5),
+                Pos2::new(c.x + 4.5, c.y + 2.5),
+                Pos2::new(c.x, c.y + 6.0),
+                Pos2::new(c.x - 4.5, c.y + 2.5),
+                Pos2::new(c.x - 5.5, c.y - 3.5),
+                Pos2::new(c.x, c.y - 6.0),
+            ];
+            painter.add(egui::Shape::line(pts, st));
+        }
+        Tab::SettingsLogs => {
+            // Horizontal sliders
+            for (dy, knob_x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -1.0)] {
+                painter.line_segment(
+                    [Pos2::new(c.x - 6.0, c.y + dy), Pos2::new(c.x + 6.0, c.y + dy)],
+                    Stroke::new(1.3_f32, col),
+                );
+                painter.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), 2.0, col);
+            }
+        }
+        Tab::About => {
+            // Info circle ("i")
+            painter.circle_stroke(c, 6.0, st);
+            painter.circle_filled(Pos2::new(c.x, c.y - 2.6), 1.1, col);
+            painter.line_segment([Pos2::new(c.x, c.y - 0.3), Pos2::new(c.x, c.y + 3.4)], st);
+        }
     }
 }
 
