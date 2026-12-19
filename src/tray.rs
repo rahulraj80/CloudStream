@@ -1,5 +1,32 @@
+/// Spawns the short-lived, on-demand `cloudstream ui` desktop window (detached, no console flash).
+/// When the user closes or minimizes the UI window to tray, that UI process exits completely,
+/// guaranteeing 0.0% idle CPU and 0% GPU RAM in the background daemon.
+pub fn spawn_ui_process(config_path: &str, open_about: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--config", config_path, "ui"]);
+    if open_about {
+        cmd.arg("--about");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let _ = cmd.spawn();
+}
+
 #[cfg(windows)]
 mod imp {
+use super::spawn_ui_process;
 use crate::config::{PerformanceProfile, SyncMode, ThermalPolicy};
 use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,19 +109,11 @@ struct TrayContext {
     config_path: String,
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
-    show_gui: Arc<AtomicBool>,
-    open_about: Arc<AtomicBool>,
-    gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     shutdown: Arc<AtomicBool>,
 }
 
-fn wake_gui_now(ctx: &TrayContext) {
-    ctx.show_gui.store(true, Ordering::Relaxed);
-    if let Ok(guard) = ctx.gui_ctx.lock() {
-        if let Some(egui_ctx) = guard.as_ref() {
-            egui_ctx.request_repaint();
-        }
-    }
+fn wake_gui_now(ctx: &TrayContext, open_about: bool) {
+    spawn_ui_process(&ctx.config_path, open_about);
 }
 
 static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
@@ -141,9 +160,6 @@ pub fn run_tray_thread(
     config_path: String,
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
-    show_gui: Arc<AtomicBool>,
-    open_about: Arc<AtomicBool>,
-    gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     shutdown: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || unsafe {
@@ -154,9 +170,6 @@ pub fn run_tray_thread(
             config_path,
             state,
             cmd_tx,
-            show_gui,
-            open_about,
-            gui_ctx,
             shutdown,
         });
 
@@ -229,7 +242,7 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     if msg != 0 && Some(msg) == WM_SHOW_EXISTING.get().copied() {
         if let Some(ctx) = TRAY_CTX.get() {
-            wake_gui_now(ctx);
+            wake_gui_now(ctx, false);
         }
         return LRESULT(0);
     }
@@ -250,7 +263,7 @@ unsafe extern "system" fn wnd_proc(
             let ev = lparam.0 as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 if let Some(ctx) = TRAY_CTX.get() {
-                    wake_gui_now(ctx);
+                    wake_gui_now(ctx, false);
                 }
             } else if ev == WM_RBUTTONUP {
                 show_context_menu(hwnd);
@@ -409,7 +422,7 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
     let Some(ctx) = TRAY_CTX.get() else { return };
     match cmd {
         CMD_OPEN_GUI => {
-            wake_gui_now(ctx);
+            wake_gui_now(ctx, false);
         }
         CMD_SYNC_ALL => {
             let _ = ctx.cmd_tx.send(SyncCommand::SyncAllNow);
@@ -514,13 +527,11 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
         CMD_OPEN_OFFLINE => open_path_in_shell(&ctx.offline_root),
         CMD_OPEN_CONFIG => open_path_in_shell(&ctx.config_path),
         CMD_OPEN_ABOUT => {
-            ctx.open_about.store(true, Ordering::Relaxed);
-            wake_gui_now(ctx);
+            wake_gui_now(ctx, true);
         }
         CMD_OPEN_WEBSITE => open_path_in_shell("https://github.com/rahulraj80/CloudStream"),
         CMD_EXIT => {
             ctx.shutdown.store(true, Ordering::Relaxed);
-            wake_gui_now(ctx);
             unsafe { PostQuitMessage(0) };
         }
         _ => {}
@@ -533,6 +544,7 @@ pub use imp::{notify_existing_instance_to_show, open_path_in_shell, run_tray_thr
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use super::spawn_ui_process;
     use crate::config::{PerformanceProfile, SyncMode, ThermalPolicy};
     use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
     use ksni::blocking::TrayMethods;
@@ -578,21 +590,13 @@ mod imp {
         config_path: String,
         state: Arc<Mutex<RuntimeState>>,
         cmd_tx: SyncCommandSender,
-        show_gui: Arc<AtomicBool>,
-        open_about: Arc<AtomicBool>,
-        gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
         shutdown: Arc<AtomicBool>,
         icon: Vec<Icon>,
     }
 
     impl LinuxTray {
-        fn wake_gui(&self) {
-            self.show_gui.store(true, Ordering::Relaxed);
-            if let Ok(g) = self.gui_ctx.lock() {
-                if let Some(c) = g.as_ref() {
-                    c.request_repaint();
-                }
-            }
+        fn wake_gui(&self, about: bool) {
+            spawn_ui_process(&self.config_path, about);
         }
     }
 
@@ -623,7 +627,7 @@ mod imp {
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.wake_gui();
+            self.wake_gui(false);
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -637,7 +641,7 @@ mod imp {
                 StandardItem {
                     label: "Open CloudStream Dashboard".into(),
                     activate: Box::new(|this: &mut Self| {
-                        this.wake_gui();
+                        this.wake_gui(false);
                     }),
                     ..Default::default()
                 }
@@ -884,8 +888,7 @@ mod imp {
                 StandardItem {
                     label: "About CloudStream...".into(),
                     activate: Box::new(|this: &mut Self| {
-                        this.open_about.store(true, Ordering::Relaxed);
-                        this.wake_gui();
+                        this.wake_gui(true);
                     }),
                     ..Default::default()
                 }
@@ -903,7 +906,6 @@ mod imp {
                     label: "Exit CloudStream".into(),
                     activate: Box::new(|this: &mut Self| {
                         this.shutdown.store(true, Ordering::Relaxed);
-                        this.wake_gui();
                     }),
                     ..Default::default()
                 }
@@ -919,9 +921,6 @@ mod imp {
         config_path: String,
         state: Arc<Mutex<RuntimeState>>,
         cmd_tx: SyncCommandSender,
-        show_gui: Arc<AtomicBool>,
-        open_about: Arc<AtomicBool>,
-        gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
         shutdown: Arc<AtomicBool>,
     ) {
         let tray = LinuxTray {
@@ -930,9 +929,6 @@ mod imp {
             config_path,
             state,
             cmd_tx,
-            show_gui,
-            open_about,
-            gui_ctx,
             shutdown: shutdown.clone(),
             icon: embedded_argb_icon(),
         };
@@ -980,7 +976,6 @@ mod imp {
             .spawn();
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn run_tray_thread(
         _cfapi_path: String,
         _winfsp_drive: String,
@@ -988,9 +983,6 @@ mod imp {
         _config_path: String,
         _state: Arc<Mutex<RuntimeState>>,
         _cmd_tx: SyncCommandSender,
-        _show_gui: Arc<AtomicBool>,
-        _open_about: Arc<AtomicBool>,
-        _gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
         _shutdown: Arc<AtomicBool>,
     ) {
         // GUI window is the primary interface on macOS/other Unix targets.

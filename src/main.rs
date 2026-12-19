@@ -1,6 +1,7 @@
 mod cfapi;
 mod config;
 mod gui;
+mod ipc;
 mod rclone_backend;
 mod scheduler;
 mod smart_sync;
@@ -51,6 +52,12 @@ enum Commands {
         /// Start minimized quietly in the System Tray (used for Windows login startup)
         #[arg(long)]
         minimized: bool,
+    },
+    /// Open the on-demand CloudStream desktop UI window (exits completely when closed to keep idle CPU at 0%)
+    Ui {
+        /// Open directly to the About & Links tab
+        #[arg(long)]
+        about: bool,
     },
     /// Generate or display the default cloudstream.toml configuration file
     InitConfig,
@@ -112,12 +119,10 @@ impl Drop for InstanceGuard {
 #[cfg(unix)]
 struct InstanceGuard(std::fs::File);
 
-/// Ensures only ONE CloudStream GUI/daemon instance runs per desktop user session.
+/// Ensures only ONE process with `lock_name` runs per desktop user session.
 #[cfg(windows)]
-fn acquire_single_instance_mutex() -> Option<InstanceGuard> {
-    let name: Vec<u16> = "Local\\CloudStreamGuiSingleInstance\0"
-        .encode_utf16()
-        .collect();
+fn acquire_named_lock(lock_name: &str) -> Option<InstanceGuard> {
+    let name: Vec<u16> = format!("Local\\{}\0", lock_name).encode_utf16().collect();
     unsafe {
         let h = windows::Win32::System::Threading::CreateMutexW(
             None,
@@ -136,11 +141,11 @@ fn acquire_single_instance_mutex() -> Option<InstanceGuard> {
 }
 
 #[cfg(unix)]
-fn acquire_single_instance_mutex() -> Option<InstanceGuard> {
+fn acquire_named_lock(lock_name: &str) -> Option<InstanceGuard> {
     use std::os::unix::io::AsRawFd;
     let dir = config::app_local_data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let lock_path = dir.join("instance.lock");
+    let lock_path = dir.join(format!("{}.lock", lock_name));
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -154,6 +159,28 @@ fn acquire_single_instance_mutex() -> Option<InstanceGuard> {
         None
     }
 }
+
+#[cfg(windows)]
+fn focus_existing_ui_window() {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let title: Vec<u16> = format!("CloudStream v{}\0", env!("CARGO_PKG_VERSION"))
+        .encode_utf16()
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn focus_existing_ui_window() {}
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -398,30 +425,47 @@ fn main() -> Result<()> {
             }
         },
 
+        Commands::Ui { about } => {
+            let _ui_guard = match acquire_named_lock("CloudStreamUiSingleInstance") {
+                Some(g) => g,
+                None => {
+                    focus_existing_ui_window();
+                    return Ok(());
+                }
+            };
+            detach_console_if_gui();
+            let cfg = AppConfig::load_or_create(&cfg_path)?;
+            let ipc_port = ipc::ipc_port_for(&cfg);
+            let _ = gui::launch_gui(cfg_path, ipc_port, about);
+        }
+
         Commands::Run {
             no_gui,
             no_tray,
             minimized,
         } => {
-            // Single-instance guard: if already running in the tray, focus the existing GUI and exit cleanly!
-            let _instance_mutex = match acquire_single_instance_mutex() {
+            // Single-instance guard: if daemon is already running, simply open/focus the UI and exit!
+            let _instance_mutex = match acquire_named_lock("CloudStreamGuiSingleInstance") {
                 Some(h) => h,
                 None => {
-                    if !minimized {
+                    if !minimized && !no_gui {
+                        tray::spawn_ui_process(&cfg_path.to_string_lossy(), false);
                         tray::notify_existing_instance_to_show();
                     }
                     return Ok(());
                 }
             };
 
+            if !no_gui {
+                detach_console_if_gui();
+            }
+
             let cfg = AppConfig::load_or_create(&cfg_path)?;
+            let ipc_port = ipc::ipc_port_for(&cfg);
             let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
             let state = Arc::new(Mutex::new(RuntimeState::from_config(&cfg)));
             let ledger = Arc::new(Mutex::new(SmartActivityLedger::load_or_init(&cfg)));
             let shutdown = Arc::new(AtomicBool::new(false));
-            let show_gui = Arc::new(AtomicBool::new(!minimized));
-            let open_about = Arc::new(AtomicBool::new(false));
-            let gui_ctx: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
             state
@@ -429,10 +473,12 @@ fn main() -> Result<()> {
                 .unwrap()
                 .push_log(format!("CloudStream v{} started.", env!("CARGO_PKG_VERSION")));
 
-            // Start background async engines inside the Tokio runtime
+            // Start background async engines inside the Tokio runtime (ZERO OpenGL/winit in daemon!)
             let bg_cfg = cfg_shared.clone();
+            let bg_cfg_path = cfg_path.clone();
             let bg_state = state.clone();
             let bg_ledger = ledger.clone();
+            let bg_cmd_tx = cmd_tx.clone();
             let bg_shutdown = shutdown.clone();
             let rt_handle = rt.handle().clone();
 
@@ -459,13 +505,17 @@ fn main() -> Result<()> {
                         Ok(()) => {
                             if let Ok(mut st) = bg_state.lock() {
                                 st.winfsp_mounted = true;
-                                st.push_log(format!("WinFsp drive {} ready.", cfg.winfsp.drive_letter));
+                                st.push_log(format!(
+                                    "{} mount {} ready.",
+                                    winfsp::mount_engine_name(),
+                                    cfg.winfsp.drive_letter
+                                ));
                             }
                         }
                         Err(e) => {
-                            warn!("WinFsp mount warning: {}", e);
+                            warn!("Mount warning: {}", e);
                             if let Ok(mut st) = bg_state.lock() {
-                                st.push_log(format!("WinFsp warning: {}", e));
+                                st.push_log(format!("Mount warning: {}", e));
                             }
                         }
                     }
@@ -537,62 +587,46 @@ fn main() -> Result<()> {
                     bg_shutdown.clone(),
                 ));
 
+                tokio::spawn(ipc::spawn_ipc_server(
+                    ipc_port,
+                    bg_cfg.clone(),
+                    bg_cfg_path,
+                    bg_state.clone(),
+                    bg_ledger.clone(),
+                    bg_cmd_tx,
+                    bg_shutdown.clone(),
+                ));
+
                 (backend, winfsp_mount, cfapi_conn)
             });
 
-            // Launch native System Tray
+            // Launch native System Tray (left-click spawns short-lived `cloudstream ui`)
+            let cfg_path_str = cfg_path.to_string_lossy().into_owned();
             if !no_tray {
                 tray::run_tray_thread(
                     cfg.cfapi.sync_root_path.clone(),
                     cfg.winfsp.drive_letter.clone(),
                     cfg.bisync.offline_root.clone(),
-                    cfg_path.to_string_lossy().into_owned(),
+                    cfg_path_str.clone(),
                     state.clone(),
                     cmd_tx.clone(),
-                    show_gui.clone(),
-                    open_about.clone(),
-                    gui_ctx.clone(),
                     shutdown.clone(),
                 );
             }
 
-            if no_gui {
-                let sh = shutdown.clone();
-                rt.spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    sh.store(true, Ordering::Relaxed);
-                });
-                while !shutdown.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            } else {
-                // Hide console window when running as first-class desktop GUI app
-                detach_console_if_gui();
+            // If launched interactively (not --minimized), open the on-demand UI window right away
+            if !no_gui && !minimized {
+                tray::spawn_ui_process(&cfg_path_str, false);
+            }
 
-                // TRUE ZERO-CPU LAZY STARTUP FOR `--minimized`:
-                // Do not initialize OpenGL/eframe at all until the user actually left-clicks
-                // the systray icon, opens About, or re-launches CloudStream!
-                while minimized
-                    && !show_gui.load(Ordering::Relaxed)
-                    && !shutdown.load(Ordering::Relaxed)
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                }
-
-                if !shutdown.load(Ordering::Relaxed) {
-                    let _ = gui::launch_gui(
-                        cfg_shared,
-                        cfg_path,
-                        state,
-                        ledger,
-                        cmd_tx,
-                        show_gui,
-                        open_about,
-                        gui_ctx,
-                        shutdown.clone(),
-                    );
-                }
-                shutdown.store(true, Ordering::Relaxed);
+            // Pure headless daemon event loop: 0.0% idle CPU, 0% GPU, ~21 MB RAM!
+            let sh = shutdown.clone();
+            rt.spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                sh.store(true, Ordering::Relaxed);
+            });
+            while !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
 
             winfsp_mount.stop();

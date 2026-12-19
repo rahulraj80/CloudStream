@@ -3,6 +3,7 @@ use crate::rclone_backend::RcloneBackend;
 use crate::smart_sync::{SmartActivityLedger, SmartTier};
 use crate::thermal::{self, SsdThermalReading, TelemetrySample, ThermalOverrideState};
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,7 @@ pub enum SyncCommand {
 }
 
 /// Live shared runtime state read by the GUI, System Tray, and Scheduler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeState {
     pub sync_mode: SyncMode,
     pub performance: PerformanceProfile,
@@ -397,6 +398,8 @@ pub async fn run_sync_orchestrator(
 ) {
     let mut last_flush = tokio::time::Instant::now();
     let mut scheduled_last_run: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut failed_backoff: HashMap<String, tokio::time::Instant> = HashMap::new();
+    const FAILURE_BACKOFF_SECS: u64 = 1800; // 30 min backoff on failing folders (e.g. missing remote dir)
     let boot_ready_at = tokio::time::Instant::now() + Duration::from_secs(15);
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -409,6 +412,7 @@ pub async fn run_sync_orchestrator(
         }
 
         if let Some(cmd) = immediate_cmd {
+            failed_backoff.clear();
             let cfg_snap = cfg.lock().unwrap().clone();
             handle_immediate_command(&cfg_snap, &state, &ledger, cmd).await;
             continue;
@@ -455,6 +459,11 @@ pub async fn run_sync_orchestrator(
                     if shutdown.load(Ordering::Relaxed) {
                         break;
                     }
+                    if let Some(until) = failed_backoff.get(&folder) {
+                        if tokio::time::Instant::now() < *until {
+                            continue;
+                        }
+                    }
                     let cur_speed = {
                         let mut st = state.lock().unwrap();
                         if st.is_user_paused() {
@@ -468,7 +477,15 @@ pub async fn run_sync_orchestrator(
                     };
 
                     info!("Smart Sync [{}] syncing '{}'...", tier.label(), folder);
-                    sync_single_folder(&cfg_snap, &state, &ledger, &folder, cur_bw, cur_tr).await;
+                    let ok = sync_single_folder(&cfg_snap, &state, &ledger, &folder, cur_bw, cur_tr).await;
+                    if ok {
+                        failed_backoff.remove(&folder);
+                    } else {
+                        failed_backoff.insert(
+                            folder.clone(),
+                            tokio::time::Instant::now() + Duration::from_secs(FAILURE_BACKOFF_SECS),
+                        );
+                    }
                 }
             }
             SyncMode::Scheduled => {
@@ -577,7 +594,7 @@ pub async fn sync_single_folder(
     folder: &str,
     bwlimit: &str,
     transfers: u32,
-) {
+) -> bool {
     if let Ok(mut st) = state.lock() {
         st.is_syncing = true;
         st.active_sync_folder = Some(folder.to_string());
@@ -594,6 +611,7 @@ pub async fn sync_single_folder(
     })
     .await;
 
+    let succeeded = matches!(res, Ok(Ok(())));
     if let Ok(mut st) = state.lock() {
         st.is_syncing = false;
         st.active_sync_folder = None;
@@ -604,13 +622,14 @@ pub async fn sync_single_folder(
         }
     }
 
-    if let Ok(Ok(())) = res {
+    if succeeded {
         if let Ok(mut guard) = ledger.lock() {
             guard.mark_synced(folder);
         }
     }
 
     tokio::time::sleep(Duration::from_secs(2)).await;
+    succeeded
 }
 
 pub async fn run_cli_sync_now(cfg: &AppConfig, tier_filter: &str) {

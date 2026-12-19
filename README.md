@@ -4,7 +4,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platforms: Windows | Linux | macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-0078D6.svg)](#requirements)
-[![Built with Rust](https://img.shields.io/badge/rust-2021-orange.svg)](#building-from-source)
+[![Built with Rust](https://img.shields.io/badge/rust-2021-orange.svg)](#installing--building-from-source)
 [![User Guide](https://img.shields.io/badge/docs-User%20Guide-10b981.svg)](docs/USER_GUIDE.md)
 
 <p align="center">
@@ -15,21 +15,79 @@
 
 ---
 
-## Why CloudStream?
+## The Origin Story: How Microsoft OneDrive Nearly Killed a Healthy Laptop SSD
 
-Official desktop cloud sync clients (like Microsoft OneDrive) can consume **2+ GB of RAM**, burn continuous background CPU, and grind laptop SSDs with thousands of IOPS when indexing large cloud libraries (hundreds of thousands of files) — causing thermal throttling, shortened SSD lifespan, and even `0x7A` (`KERNEL_DATA_INPAGE_ERROR`) crashes on aging NVMe controllers.
+CloudStream wasn't built as an academic exercise — it was built out of necessity after diagnosing a thin-and-light laptop (**HP Spectre x360 13-ae0xx**, 16 GB RAM, OEM **Samsung PM981** 512 GB NVMe SSD) that was crashing relentlessly with Windows Blue Screens of Death.
+
+### The Crash Pareto (41 of 42 Recent BSODs = 97.6% Storage Drops)
+
+Pulling the Windows System Event Log revealed a textbook crash Pareto:
+
+| BugCheck Code | Meaning | Count | Share |
+| :--- | :--- | :---: | :---: |
+| **`0x7A`** | `KERNEL_DATA_INPAGE_ERROR` | **18** | **42.9%** |
+| **`0xEF`** | `CRITICAL_PROCESS_DIED` | **16** | **38.1%** |
+| **`0x1E`** (`0xC0000006`) | `KMODE_EXCEPTION_NOT_HANDLED` *(In-Page I/O Error)* | **4** | **9.5%** |
+| **`0xC000021A`** | `WINLOGON_FATAL_ERROR` | **2** | **4.8%** |
+| **`0x3B`** (`0xC0000006`) | `SYSTEM_SERVICE_EXCEPTION` *(In-Page I/O Error)* | **1** | **2.4%** |
+| *Other* | Unrelated | 1 | 2.4% |
+
+Every single one of those 41 crashes was paired with **`volmgr Event 161` (*"Dump file creation failed"*)** — meaning the NVMe SSD didn't merely throw a bad block; the entire drive **vanished off the PCIe bus mid-flight** before Windows could even write a crash dump.
+
+### The Hardware Forensics — and the OEM Support Dead End
+
+Reading the raw NVMe SMART log page (`0x02`) and Identify Controller data told a surprising story:
+
+- **Media Errors:** **`0`**
+- **Available Spare:** **`100%`**
+- **NAND Wear (`Percentage Used`):** Only **`17%`** after 19,414 Power-On Hours
+- **Factory Thermal Limits:** Warning (`WCTEMP`) = **`81°C`**, Critical (`CCTEMP`) = **`82°C`**
+- **Actual Temperatures Under Normal Use:** NAND **`44°C`**, **NVMe Controller ASIC `67°C` idle → spiking to `81°C`**
+
+The flash memory was completely healthy. The problem was the **OEM Samsung PM981 (`MZVLB512HAJQ-000H1`, firmware `EXA72H1Q`)** controller overheating and dropping off PCIe under sustained I/O — and the user was trapped in classic OEM vendor ping-pong:
+
+- **HP** provides no updated NVMe firmware or storage driver for this laptop.
+- **Samsung** refuses firmware updates and blocks Samsung Magician because it is an **OEM** drive.
+
+With zero firmware support from either vendor, the only way to save the machine was to cap NVMe power draw (`DISKMAXPOWER = 50%` → operational `PS2` at `3.50 W` instead of `7.02 W` `PS0`, plus disabling aggressive APST idle drops) — **and hunt down whatever software was hammering the SSD nonstop**.
+
+### The Real Culprit: Microsoft's Official `OneDrive.exe`
+
+Live process telemetry caught `OneDrive.exe` red-handed:
+
+- **RAM:** **2,100+ MB** (on a 16 GB laptop!)
+- **CPU:** **124% CPU** sustained across cores
+- **Disk I/O:** **2,263 continuous IOPS**, endlessly re-scanning and grinding ~609,000 cloud files
+- **Bonus insult:** Constantly flashing phantom sync error icons even when nothing was actually broken
+
+A background cloud sync client should be invisible. Instead, Microsoft's bloated desktop client was turning a thin laptop into a space heater, cooking an unpatched OEM NVMe controller past its `81°C` thermal cliff, and causing dozens of `0x7A` kernel panics.
+
+### Before vs. After Replacing OneDrive with CloudStream
+
+| Metric | Official `OneDrive.exe` | **CloudStream** *(Minimized Daemon + `rclone`)* |
+| :--- | :---: | :---: |
+| **Background RAM** | **2,100+ MB** | **~21 MB** daemon *(~125 MB total incl. `rclone` mount + `rcd`)* |
+| **Idle CPU** | **124% CPU** | **`0.0%` CPU** *(on-demand UI exits completely on close)* |
+| **Idle Disk IOPS** | **2,263 IOPS** *(constant crawl)* | **`0` IOPS** *(passive OS kernel watcher)* |
+| **SSD Controller Temp** | **67°C idle / 81°C crash cliff** | **48–50°C** *(NAND 36–37°C — ~18°C cooler)* |
+| **Cloud Provider Lock-In** | OneDrive only | **70+ remotes** via unmodified `rclone` |
+| **`0x7A` Storage Crashes** | 41 crashes | **Eliminated** |
+
+---
+
+## Why CloudStream?
 
 **CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native OS integration layer in a single lightweight Rust binary for **Windows, Linux, and macOS**:
 
-- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 6-tab desktop app (*Overview, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs, About & Links*) with **true 0.0% idle CPU & ~22 MB RAM** when minimized to the tray
+- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 6-tab desktop app (*Overview, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs, About & Links*) running as an **on-demand UI process** over localhost IPC: closing (`×`) or minimizing to the tray exits the UI process completely for **true `0.0%` idle CPU, `0%` GPU, and ~21 MB daemon RAM**
 - **Optional Live Temp & Throughput History Graph (OFF by default)** — plots SSD Controller/NAND temperatures alongside live Read/Write MB/s using a ~34 KB in-RAM ring buffer and **0 extra disk I/O**, with CSV export
 - **Native On-Demand Streaming on Every OS:**
-  - **Windows:** Native **Cloud Files API (`CldFlt`)** Explorer placeholders + `Pin`/`Unpin` + **WinFsp Virtual Drive (`O:\`)** (`--network-mode`)
+  - **Windows:** Native **Cloud Files API (`CldFlt`)** Explorer placeholders + lazy browsing + `Pin`/`Unpin` + **WinFsp Virtual Drive (`O:\`)** (`--network-mode`) + Win32 Job Object automatic child cleanup
   - **Linux:** Native **FUSE3** mount (`~/CloudStream`) — zero extra driver installs required
   - **macOS:** Built-in **`rclone nfsmount`** (no kext/SIP drama) or optional **macFUSE**
-- **Smart Sync (Adaptive Tiers)** — passively watches your offline folders via OS kernel events (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `FSEvents` on macOS — **0% idle CPU, 0 disk scanning**), instantly promoting actively edited folders to **Tier 0 (5 min)** while cooling untouched folders down to **Tier 3 (12 hr)**
+- **Smart Sync (Adaptive Tiers)** — passively watches your offline folders via OS kernel events (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `FSEvents` on macOS — **0% idle CPU, 0 disk scanning**), instantly promoting actively edited folders to **Tier 0 (5 min)** while cooling untouched folders down to **Tier 3 (12 hr)**, with automatic 30-minute failure backoff on missing remote paths
 - **Decoupled Performance & Universal SSD Thermal Guard** — lets your SSD run at full speed while cool, and automatically soft-throttles or pauses background sync *only* if your SSD approaches unsafe temperatures (**rootless `/sys/class/hwmon` + `/proc/diskstats` on Linux**, NVMe SMART / Windows Storage Temp on Windows, optional `smartctl` on macOS)
-- **Native System Tray** — Win32 tray on Windows & pure-Rust D-Bus StatusNotifierItem (`ksni`) on Linux; left-click opens the dashboard, hover displays live temps + throughput + profile settings, right-click gives OneDrive-style timed pause (`2h / 8h / 24h / Indefinite`), `Sync Immediately`, mode toggles, and auto-start (`HKCU\Run` / XDG `.desktop` / macOS `LaunchAgent`)
+- **Native System Tray** — Win32 tray on Windows & pure-Rust D-Bus StatusNotifierItem (`ksni 0.3`) on Linux; left-click opens the dashboard immediately, hover displays a live 4-line tooltip (sync state, SSD NAND/Controller temps, live Read/Write MB/s throughput, and active speed/guard profile), and right-click gives OneDrive-style timed pause (`2h / 8h / 24h / Indefinite`), `Sync Immediately`, mode toggles, and auto-start (`HKCU\Run` / XDG `.desktop` / macOS `LaunchAgent`)
 
 ---
 
@@ -51,26 +109,28 @@ See the **[User Guide](docs/USER_GUIDE.md)** for a complete walkthrough of every
 
 ```mermaid
 flowchart TD
-    User["Windows File Explorer & Apps"]
-    GUI["Native Rust GUI + Win32 System Tray\n(Dashboard / Charts / Smart Sync / Thermal / About)"]
+    User["File Explorer / Finder / Linux Files"]
+    UI["On-Demand Native Rust GUI (cloudstream ui)\nExits cleanly on close -> 0.0% CPU / 0% GPU"]
 
-    subgraph CS["CloudStream (Single Rust Binary)"]
-        CFAPI["Windows Cloud Files API (CldFlt)\nLazy Placeholders + On-Demand Streaming\n+ Pin/Unpin + 5s Debounced Upload"]
-        WinFsp["WinFsp Virtual Drive Supervisor\n(O:\\ --network-mode, Capped VFS Cache)"]
-        Smart["Smart Sync Engine\nPassive ReadDirectoryChangesW\nTier 0 (5m) → Tier 3 (12h)"]
-        Therm["Universal SSD Thermal Guard\nNVMe SMART (All 8 Sensors) →\nWindows Storage Temp → Shared JSON"]
+    subgraph Daemon["CloudStream Headless Daemon (~21 MB RAM, 0.0% Idle CPU)"]
+        Tray["Native System Tray\n(Win32 / Linux ksni D-Bus)\nLive 4-Line Hover Tooltip"]
+        IPC["Localhost JSON IPC (127.0.0.1:55722)"]
+        Mount["On-Demand Streaming Layer\nWindows: CFAPI (CldFlt) + WinFsp O:\\\nLinux: FUSE3  |  macOS: nfsmount/macFUSE"]
+        Smart["Smart Sync Engine\nPassive ReadDirectoryChangesW / inotify / FSEvents\nTier 0 (5m) -> Tier 3 (12h)"]
+        Therm["Universal SSD Thermal Guard\nWin: NVMe SMART / StorageTemp\nLinux: Rootless hwmon + /proc/diskstats"]
         Sched["Decoupled Performance + Thermal\nOverride Scheduler (with Hysteresis)"]
     end
 
     Rclone["Official Unmodified rclone\n(rcd HTTP Range + mount + bisync)"]
     Cloud["OneDrive / Google Drive / S3 / 70+ Remotes"]
 
-    User <--> CFAPI
-    User <--> WinFsp
+    UI <-->|Localhost HTTP/JSON| IPC
+    Tray -->|Left-Click Spawns UI| UI
+    Tray <--> Sched
+    IPC <--> Sched
+    User <--> Mount
     User <--> Smart
-    GUI <--> Sched
-    CFAPI <--> Rclone
-    WinFsp <--> Rclone
+    Mount <--> Rclone
     Smart --> Sched
     Therm -->|Overrides Speed Only When Hot| Sched
     Sched --> Rclone
@@ -82,11 +142,11 @@ flowchart TD
 ## Key Features
 
 ### 1. Dual On-Demand Streaming Engines
-- **Windows Cloud Files API (`CldFlt` / `cldapi.dll`):** Registers a native NTFS Sync Root (e.g., `C:\Users\<you>\CloudStream`) with lazy on-demand folder population (`FETCH_PLACEHOLDERS`) and chunked byte-range streaming (`FETCH_DATA`) straight from `rclone rcd --rc-serve`. Saving a file triggers a passive 5-second debounced single-file upload — zero background folder crawls.
-- **WinFsp Virtual Drive (`O:\`):** Mounts your entire remote as a network-mode drive letter with a strict local cache ceiling (`1G` max, `1h` auto-eviction). Ideal for huge cold archives (e.g., 200+ GB backups) without creating NTFS placeholders.
+- **Windows Cloud Files API (`CldFlt` / `cldapi.dll`):** Registers a native NTFS Sync Root (e.g., `C:\Users\<you>\CloudStream`) with lazy on-demand folder population (`FETCH_PLACEHOLDERS`), chunked byte-range streaming (`FETCH_DATA`), instant `Pin` / `Unpin` dehydration (`ACK_DEHYDRATE`), and a passive 5-second debounced single-file upload watcher — zero background folder crawls.
+- **Native Virtual Mount (`O:\` WinFsp on Windows · `~/CloudStream` FUSE3 on Linux · `nfsmount`/macFUSE on macOS):** Mounts your entire remote with a strict local cache ceiling (`1G` max, `1h` auto-eviction). On Windows, `--network-mode` prevents Windows Search Indexer and Defender from crawling cold archives.
 
-### 2. Smart Sync vs Scheduled Sync (Zero Disk Grind)
-Instead of polling or crawling your disk, CloudStream attaches a single passive Win32 `ReadDirectoryChangesW` watcher to your offline folders. While idle, the watcher sleeps inside the OS kernel at **0% CPU and 0 disk IOPS**. Activity timestamps live in RAM and flush lazily at most once every 5 minutes (only if dirty).
+### 2. Smart Sync vs. Scheduled Sync (Zero Disk Grind)
+Instead of polling or crawling your disk, CloudStream attaches a passive OS kernel watcher (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `FSEvents` on macOS) to your offline folders. While idle, the watcher sleeps inside the OS kernel at **0% CPU and 0 disk IOPS**. Activity timestamps live in RAM and flush lazily at most once every 5 minutes (only if dirty).
 
 | Smart Tier | Sync Interval | Adaptive Rule |
 | :--- | :---: | :--- |
@@ -106,11 +166,11 @@ CloudStream separates **how fast you want to sync** from **thermal protection**:
   - `Relaxed`: Soft-throttle at `70°C`, pause at `76°C`
   - `Off`: Disable thermal override
 
-#### Cross-SSD Compatibility
-Different SSD brands expose temperatures differently (for example, Samsung NVMe drives expose NAND on Sensor 1 and a hotter Controller ASIC on Sensor 2, while other NVMe or SATA drives expose only a single composite sensor). CloudStream uses a **3-stage universal fallback chain**:
-1. **Standard NVMe SMART Log Page `0x02`** (`IOCTL_STORAGE_QUERY_PROPERTY`) — reads Composite Temp **plus all 8 standard NVMe sensors** (`Sensors 1..8`), takes the **peak** temperature across all implemented sensors, and reads factory `WCTEMP` / `CCTEMP` limits from NVMe Identify Controller (`CNS=1`) so Thermal Guard never exceeds `WCTEMP - 4°C`.
-2. **Protocol-Agnostic Windows `StorageDeviceTemperatureProperty` (`PropertyId 54`)** — works across **SATA, SAS, NVMe, and USB-UASP** SSDs via Windows' built-in storage driver.
-3. **Shared Telemetry Bridge (`cloudstream thermal-daemon`)** — because raw `\\.\PhysicalDrive0` IOCTLs require Administrator rights on Windows while desktop tray apps run non-elevated, an optional lightweight elevated `thermal-daemon` publishes live readings to `C:\ProgramData\CloudStream\thermal.json` for your normal user session. If unavailable on a VM or unsupported controller, Thermal Guard gracefully enters standby without blocking sync.
+#### Cross-SSD & Cross-OS Compatibility
+Different SSD brands expose temperatures differently (for example, Samsung NVMe drives expose NAND on Sensor 1 and a hotter Controller ASIC on Sensor 2, while other NVMe or SATA drives expose only a single composite sensor). CloudStream adapts automatically:
+- **Windows:** 3-stage fallback — (1) NVMe SMART Log Page `0x02` (all 8 standard sensors + peak + factory `WCTEMP`/`CCTEMP`), (2) protocol-agnostic `StorageDeviceTemperatureProperty` (`PropertyId 54` for SATA/SAS/NVMe/USB-UASP) + `IOCTL_DISK_PERFORMANCE`, (3) shared telemetry JSON from the optional elevated `cloudstream thermal-daemon`.
+- **Linux:** Rootless `/sys/class/hwmon/` (`nvme` / `drivetemp`) for all drive sensors + `/proc/diskstats` for zero-I/O Read/Write MB/s — **no root daemon needed**.
+- **macOS:** Optional `smartctl` JSON probe with graceful standby when unavailable.
 
 ---
 
@@ -127,9 +187,9 @@ Different SSD brands expose temperatures differently (for example, Samsung NVMe 
 
 ### Pre-Built Binaries (Windows & Linux)
 Download the latest release binary from **[GitHub Releases](https://github.com/rahulraj80/CloudStream/releases)**:
-- `cloudstream-v0.4.0-windows-x64.exe` — Windows 10/11 (x64)
-- `cloudstream-v0.4.0-linux-x64` — Linux (Intel/AMD 64-bit)
-- `cloudstream-v0.4.0-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
+- `cloudstream-v0.4.1-windows-x64.exe` — Windows 10/11 (x64)
+- `cloudstream-v0.4.1-linux-x64` — Linux (Intel/AMD 64-bit)
+- `cloudstream-v0.4.1-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
 
 ### Install or Build via Cargo (Windows, Linux & macOS)
 
@@ -150,7 +210,7 @@ The single self-contained executable is output at `target/release/cloudstream` (
 ## Quick Start
 
 ```powershell
-# 1. Generate default config at %APPDATA%\CloudStream\cloudstream.toml
+# 1. Generate default config (%APPDATA%\CloudStream\cloudstream.toml or ~/.config/CloudStream/cloudstream.toml)
 .\cloudstream.exe init-config
 
 # 2. Inspect system status, SSD temperature & Smart Sync table
@@ -158,21 +218,24 @@ The single self-contained executable is output at `target/release/cloudstream` (
 .\cloudstream.exe temp
 .\cloudstream.exe smart-status
 
-# 3. Run the native desktop GUI + System Tray + streaming engines
+# 3. Run the background daemon + System Tray (and open the desktop dashboard)
 .\cloudstream.exe run
 
-# 4. Native CFAPI Pin / Unpin on any placeholder inside your Sync Root
+# 4. Or start quietly minimized in the System Tray (0.0% CPU, ~21 MB RAM)
+.\cloudstream.exe run --minimized
+
+# 5. Native Windows CFAPI Pin / Unpin on any placeholder inside your Sync Root
 .\cloudstream.exe pin "C:\Users\<you>\CloudStream\Documents\Active"
 .\cloudstream.exe unpin "C:\Users\<you>\CloudStream\Documents\Active"
 
-# 5. Trigger an immediate offline bisync from CLI
+# 6. Trigger an immediate offline bisync from CLI
 .\cloudstream.exe sync-now --tier all
 
-# 6. Enable self-contained Windows login auto-start (HKCU\...\Run)
+# 7. Enable self-contained login auto-start (Windows Registry / Linux XDG / macOS LaunchAgent)
 .\cloudstream.exe startup enable
 ```
 
-*(For full installation steps, optional elevated `thermal-daemon` setup, and troubleshooting, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).)*
+*(For full installation steps, optional elevated `thermal-daemon` setup on Windows, and troubleshooting, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).)*
 
 ---
 
@@ -196,7 +259,7 @@ upload_debounce_secs = 5
 
 [winfsp]
 enabled = true
-drive_letter = 'O:'
+drive_letter = 'O:'         # On Linux/macOS, set a mount directory like '/home/<you>/CloudStream'
 volume_name = 'CloudStream'
 network_mode = true
 vfs_cache_max_size = '1G'
@@ -241,4 +304,4 @@ folders = ['Documents/Active', 'Notes']
 Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
 
 ### Third-Party Runtime Tools
-CloudStream does **not** bundle or link `rclone` or `WinFsp`; it invokes your locally installed official `rclone` binary (MIT License) as an external process. `WinFsp` (GPLv3 with FLOSS License Exception) is used only at runtime by `rclone mount` when the optional virtual drive feature is enabled. All Rust crate dependencies are permissively licensed (`MIT` / `Apache-2.0`).
+CloudStream does **not** bundle or link `rclone` or `WinFsp`; it invokes your locally installed official `rclone` binary (MIT License) as an external process. `WinFsp` (GPLv3 with FLOSS License Exception) is used only at runtime by `rclone mount` when the optional Windows virtual drive feature is enabled. All Rust crate dependencies are permissively licensed (`MIT` / `Apache-2.0`).

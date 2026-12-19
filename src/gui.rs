@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, PerformanceProfile, SyncMode, ThermalPolicy};
-use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
+use crate::ipc::{IpcClient, UiAction, UiSnapshot};
+use crate::scheduler::RuntimeState;
 use crate::smart_sync::{SmartActivityLedger, SmartTier};
 use crate::startup;
 use crate::thermal::{TelemetrySample, ThermalOverrideState};
@@ -10,9 +11,8 @@ use chrono::Local;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -54,18 +54,14 @@ enum Tab {
 }
 
 pub struct CloudStreamGui {
-    cfg: Arc<Mutex<AppConfig>>,
+    ipc: IpcClient,
+    snap: UiSnapshot,
+    daemon_connected: bool,
+    last_refresh: Instant,
     cfg_path: PathBuf,
-    state: Arc<Mutex<RuntimeState>>,
-    ledger: Arc<Mutex<SmartActivityLedger>>,
-    cmd_tx: SyncCommandSender,
-    show_gui: Arc<AtomicBool>,
-    open_about: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
     logo_tex: egui::TextureHandle,
     rclone_version: String,
     tab: Tab,
-    window_hidden: bool,
     new_folder_input: String,
     new_folder_tier: usize,
     toast_msg: Option<String>,
@@ -124,25 +120,37 @@ fn detect_rclone_version(binary_path: &str) -> String {
     }
 }
 
-pub fn launch_gui(
-    cfg: Arc<Mutex<AppConfig>>,
-    cfg_path: PathBuf,
-    state: Arc<Mutex<RuntimeState>>,
-    ledger: Arc<Mutex<SmartActivityLedger>>,
-    cmd_tx: SyncCommandSender,
-    show_gui: Arc<AtomicBool>,
-    open_about: Arc<AtomicBool>,
-    gui_ctx: Arc<Mutex<Option<egui::Context>>>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<()> {
+pub fn launch_gui(cfg_path: PathBuf, ipc_port: u16, open_about: bool) -> Result<()> {
     let icon_rgba = include_bytes!("../assets/cloudstream_64.rgba").to_vec();
     let icon_data = Arc::new(egui::IconData {
         rgba: icon_rgba.clone(),
         width: 64,
         height: 64,
     });
-    let rclone_bin = cfg.lock().unwrap().rclone.binary_path.clone();
-    let rclone_version = detect_rclone_version(&rclone_bin);
+
+    let ipc = IpcClient::new(ipc_port);
+    let (snap, daemon_connected) = match ipc.fetch_snapshot() {
+        Ok(s) => (s, true),
+        Err(_) => {
+            let cfg = AppConfig::load_or_create(&cfg_path).unwrap_or_else(|_| AppConfig::default_for_current_user());
+            let ledger = SmartActivityLedger::load_or_init(&cfg);
+            let mut st = RuntimeState::from_config(&cfg);
+            if let Ok(r) = crate::thermal::read_ssd_thermal(&cfg.thermal) {
+                st.latest_thermal = Some(r);
+            }
+            (
+                UiSnapshot {
+                    config: cfg,
+                    config_path: cfg_path.to_string_lossy().into_owned(),
+                    state: st,
+                    ledger_folders: ledger.folders,
+                },
+                false,
+            )
+        }
+    };
+
+    let rclone_version = detect_rclone_version(&snap.config.rclone.binary_path);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -158,34 +166,26 @@ pub fn launch_gui(
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx);
-            if let Ok(mut g) = gui_ctx.lock() {
-                *g = Some(cc.egui_ctx.clone());
-            }
             let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
             let logo_tex = cc.egui_ctx.load_texture(
                 "cloudstream_logo",
                 logo_img,
                 egui::TextureOptions::LINEAR,
             );
-            let initial_tab = if open_about.swap(false, Ordering::Relaxed) {
+            let initial_tab = if open_about {
                 Tab::About
             } else {
                 Tab::Dashboard
             };
-            show_gui.store(false, Ordering::Relaxed);
             Ok(Box::new(CloudStreamGui {
-                cfg,
+                ipc,
+                snap,
+                daemon_connected,
+                last_refresh: Instant::now(),
                 cfg_path,
-                state,
-                ledger,
-                cmd_tx,
-                show_gui,
-                open_about,
-                shutdown,
                 logo_tex,
                 rclone_version,
                 tab: initial_tab,
-                window_hidden: false,
                 new_folder_input: String::new(),
                 new_folder_tier: 0,
                 toast_msg: None,
@@ -244,37 +244,10 @@ fn pill(ui: &mut egui::Ui, label: &str, color: Color32) {
 
 impl eframe::App for CloudStreamGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1. Exit cleanly if tray "Exit CloudStream" triggered shutdown
-        if self.shutdown.load(Ordering::Relaxed) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-
-        // 2. Intercept window 'X' close -> hide quietly to System Tray (0% CPU/GPU: no repaint timer!)
-        if ctx.input(|i| i.viewport().close_requested()) && !self.shutdown.load(Ordering::Relaxed) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.window_hidden = true;
-        }
-
-        // 3. Re-show & focus immediately when Tray icon is left-clicked or "Open Dashboard" / "About" is chosen
-        if self.open_about.swap(false, Ordering::Relaxed) {
-            self.tab = Tab::About;
-        }
-        if self.show_gui.swap(false, Ordering::Relaxed) {
-            self.window_hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-
-        // CRITICAL ZERO-CPU GUARD: When hidden in the System Tray, DO NOT schedule
-        // `request_repaint_after(...)`! On Windows/OpenGL, hidden repaint timers spin winit
-        // without VSync at 100% CPU. Instead, `tray.rs` calls `egui_ctx.request_repaint()`
-        // purely on demand when the user clicks the tray icon or exits.
-        if self.window_hidden {
-            return;
+        // Refresh live state from headless daemon every 2 seconds while window is open.
+        // Closing ('X') or clicking "Minimize to Tray" exits this UI process completely -> 0.0% CPU!
+        if self.last_refresh.elapsed() >= Duration::from_secs(2) {
+            self.refresh_from_daemon();
         }
         ctx.request_repaint_after(Duration::from_secs(2));
 
@@ -368,13 +341,14 @@ impl eframe::App for CloudStreamGui {
                         )
                         .clicked()
                     {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        self.window_hidden = true;
+                        // Exit UI process cleanly so OS immediately frees 100% of OpenGL CPU & RAM;
+                        // background daemon + systray stay active at 0.0% CPU!
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.add_space(8.0);
 
-                    if let Ok(st) = self.state.lock() {
+                    {
+                        let st = &self.snap.state;
                         let (temp_str, col) = match &st.latest_thermal {
                             Some(r) => {
                                 let c = match st.thermal_override {
@@ -389,7 +363,9 @@ impl eframe::App for CloudStreamGui {
                         pill(ui, &temp_str, col);
                         ui.add_space(6.0);
 
-                        if let Some(p) = st.pause_status_text() {
+                        if !self.daemon_connected {
+                            pill(ui, "Daemon Offline", ACCENT_CORAL);
+                        } else if let Some(p) = st.pause_status_text() {
                             pill(ui, &p, ACCENT_AMBER);
                         } else if st.is_syncing {
                             pill(ui, "Syncing...", ACCENT_CYAN);
@@ -440,19 +416,31 @@ impl eframe::App for CloudStreamGui {
 }
 
 impl CloudStreamGui {
-    fn persist_runtime_to_config(&mut self) {
-        let mut cfg = self.cfg.lock().unwrap();
-        if let Ok(st) = self.state.lock() {
-            cfg.smart_sync.mode = st.sync_mode;
-            cfg.performance.profile = st.performance;
-            cfg.thermal.policy = st.thermal_policy;
-            cfg.thermal.enabled = st.thermal_policy != ThermalPolicy::Off;
-            cfg.thermal.record_telemetry_history = st.record_telemetry;
-            cfg.thermal.history_sample_secs = st.history_sample_secs;
+    fn refresh_from_daemon(&mut self) {
+        self.last_refresh = Instant::now();
+        match self.ipc.fetch_snapshot() {
+            Ok(s) => {
+                self.snap = s;
+                self.daemon_connected = true;
+            }
+            Err(_) => {
+                self.daemon_connected = false;
+            }
         }
-        match cfg.save(&self.cfg_path) {
-            Ok(()) => self.toast_msg = Some(format!("Saved settings to {}", self.cfg_path.display())),
-            Err(e) => self.toast_msg = Some(format!("Failed saving config: {}", e)),
+    }
+
+    fn dispatch(&mut self, action: UiAction, show_toast: bool) {
+        match self.ipc.send_action(&action) {
+            Ok(resp) => {
+                if show_toast || !resp.ok {
+                    self.toast_msg = Some(resp.message);
+                }
+                self.refresh_from_daemon();
+            }
+            Err(e) => {
+                self.daemon_connected = false;
+                self.toast_msg = Some(format!("Background daemon unreachable: {}", e));
+            }
         }
     }
 
@@ -465,8 +453,8 @@ impl CloudStreamGui {
         );
         ui.add_space(14.0);
 
-        let st = self.state.lock().unwrap().clone();
-        let cfg = self.cfg.lock().unwrap().clone();
+        let st = self.snap.state.clone();
+        let cfg = self.snap.config.clone();
 
         // Top Row: SSD Thermal Health + Sync Controls
         ui.columns(2, |cols| {
@@ -562,15 +550,13 @@ impl CloudStreamGui {
                         )
                         .clicked()
                     {
-                        let _ = self.cmd_tx.send(SyncCommand::SyncAllNow);
-                        self.toast_msg = Some("Triggered immediate bisync for all offline folders.".into());
+                        self.dispatch(UiAction::SyncAllNow, true);
                     }
                     if ui
                         .add(egui::Button::new("Sync Tier 0 (Hot)").min_size(Vec2::new(115.0, 32.0)))
                         .clicked()
                     {
-                        let _ = self.cmd_tx.send(SyncCommand::SyncTier0Now);
-                        self.toast_msg = Some("Triggered immediate Tier 0 (Hot) sync.".into());
+                        self.dispatch(UiAction::SyncTier0Now, true);
                     }
                 });
 
@@ -579,23 +565,23 @@ impl CloudStreamGui {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("2h").clicked() {
-                        self.state.lock().unwrap().pause_for_hours(2);
+                        self.dispatch(UiAction::PauseHours(2), false);
                     }
                     if ui.button("8h").clicked() {
-                        self.state.lock().unwrap().pause_for_hours(8);
+                        self.dispatch(UiAction::PauseHours(8), false);
                     }
                     if ui.button("24h").clicked() {
-                        self.state.lock().unwrap().pause_for_hours(24);
+                        self.dispatch(UiAction::PauseHours(24), false);
                     }
                     if ui.button("Indefinite").clicked() {
-                        self.state.lock().unwrap().pause_indefinitely();
+                        self.dispatch(UiAction::PauseIndefinitely, false);
                     }
                     if st.pause_status_text().is_some() {
                         if ui
                             .add(egui::Button::new(RichText::new("Resume").color(Color32::BLACK)).fill(ACCENT_EMERALD))
                             .clicked()
                         {
-                            self.state.lock().unwrap().resume();
+                            self.dispatch(UiAction::Resume, false);
                         }
                     }
                 });
@@ -698,18 +684,14 @@ impl CloudStreamGui {
         );
         ui.add_space(12.0);
 
-        let (mut recording, mut sample_secs, samples, policy, latest_r, live_r, live_w) = {
-            let st = self.state.lock().unwrap();
-            (
-                st.record_telemetry,
-                st.history_sample_secs,
-                st.history.iter().cloned().collect::<Vec<_>>(),
-                st.thermal_policy,
-                st.latest_thermal.clone(),
-                st.live_read_mb_s,
-                st.live_write_mb_s,
-            )
-        };
+        let st = &self.snap.state;
+        let mut recording = st.record_telemetry;
+        let sample_secs = st.history_sample_secs;
+        let samples: Vec<_> = st.history.iter().cloned().collect();
+        let policy = st.thermal_policy;
+        let latest_r = st.latest_thermal.clone();
+        let live_r = st.live_read_mb_s;
+        let live_w = st.live_write_mb_s;
 
         card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -717,26 +699,32 @@ impl CloudStreamGui {
                     .checkbox(&mut recording, RichText::new("Record Live History").strong().size(14.0))
                     .changed();
                 if rec_changed {
-                    let mut st = self.state.lock().unwrap();
-                    st.record_telemetry = recording;
-                    st.push_log(format!("Live telemetry history recording set to {}.", recording));
-                    drop(st);
-                    self.persist_runtime_to_config();
+                    self.dispatch(
+                        UiAction::SetTelemetryRecording {
+                            enabled: recording,
+                            sample_secs,
+                        },
+                        true,
+                    );
                 }
 
                 ui.add_space(16.0);
                 ui.label(RichText::new("Sample every:").color(TEXT_MUTED));
                 for secs in [5u64, 15, 30] {
                     if ui.selectable_label(sample_secs == secs, format!("{}s", secs)).clicked() {
-                        sample_secs = secs;
-                        self.state.lock().unwrap().history_sample_secs = secs;
-                        self.persist_runtime_to_config();
+                        self.dispatch(
+                            UiAction::SetTelemetryRecording {
+                                enabled: recording,
+                                sample_secs: secs,
+                            },
+                            true,
+                        );
                     }
                 }
 
                 ui.add_space(16.0);
                 if ui.button("Clear History").clicked() {
-                    self.state.lock().unwrap().history.clear();
+                    self.dispatch(UiAction::ClearHistory, false);
                 }
                 if ui.button("Export CSV").clicked() {
                     let out_path = export_csv_dir().join(format!(
@@ -822,18 +810,14 @@ impl CloudStreamGui {
 
         // Sync Mode Toggle Card
         card_frame().show(ui, |ui| {
-            let mut mode = self.state.lock().unwrap().sync_mode;
+            let mode = self.snap.state.sync_mode;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Active Mode:").strong());
                 if ui.selectable_label(mode == SyncMode::Smart, "Smart Sync (Adaptive 5m / 30m / 2h / 12h)").clicked() {
-                    mode = SyncMode::Smart;
-                    self.state.lock().unwrap().sync_mode = mode;
-                    self.persist_runtime_to_config();
+                    self.dispatch(UiAction::SetSyncMode(SyncMode::Smart), true);
                 }
                 if ui.selectable_label(mode == SyncMode::Scheduled, "Scheduled Sync (Fixed Tiers)").clicked() {
-                    mode = SyncMode::Scheduled;
-                    self.state.lock().unwrap().sync_mode = mode;
-                    self.persist_runtime_to_config();
+                    self.dispatch(UiAction::SetSyncMode(SyncMode::Scheduled), true);
                 }
             });
         });
@@ -858,21 +842,9 @@ impl CloudStreamGui {
                 if ui.button("+ Add").clicked() {
                     let clean = self.new_folder_input.trim().replace('\\', "/").trim_matches('/').to_string();
                     if !clean.is_empty() {
-                        {
-                            let mut cfg = self.cfg.lock().unwrap();
-                            if cfg.bisync.tiers.len() <= self.new_folder_tier {
-                                cfg.bisync.tiers.push(crate::config::BisyncTier {
-                                    name: format!("tier{}", self.new_folder_tier + 1),
-                                    interval_minutes: 60,
-                                    folders: Vec::new(),
-                                });
-                            }
-                            if !cfg.bisync.tiers[self.new_folder_tier].folders.contains(&clean) {
-                                cfg.bisync.tiers[self.new_folder_tier].folders.push(clean.clone());
-                            }
-                        }
+                        let tier_idx = self.new_folder_tier;
                         self.new_folder_input.clear();
-                        self.persist_runtime_to_config();
+                        self.dispatch(UiAction::AddFolder { folder: clean, tier_idx }, true);
                     }
                 }
             });
@@ -881,9 +853,13 @@ impl CloudStreamGui {
         ui.add_space(12.0);
 
         // Live Folder Table
-        let cfg_snap = self.cfg.lock().unwrap().clone();
-        let ledger_snap = self.ledger.lock().unwrap().folders.clone();
+        let cfg_snap = self.snap.config.clone();
+        let temp_ledger = SmartActivityLedger {
+            folders: self.snap.ledger_folders.clone(),
+            dirty: false,
+        };
         let mut to_remove: Option<String> = None;
+        let mut to_sync: Option<String> = None;
 
         card_frame().show(ui, |ui| {
             egui::Grid::new("smart_sync_table")
@@ -899,12 +875,9 @@ impl CloudStreamGui {
                     ui.end_row();
 
                     for folder in cfg_snap.all_offline_folders() {
-                        let tier = {
-                            let l = self.ledger.lock().unwrap();
-                            l.compute_tier(&folder, &cfg_snap.smart_sync)
-                        };
+                        let tier = temp_ledger.compute_tier(&folder, &cfg_snap.smart_sync);
                         let mins = tier.interval_minutes(&cfg_snap.smart_sync);
-                        let entry = ledger_snap.get(&folder);
+                        let entry = temp_ledger.folders.get(&folder);
                         let last_mod = entry
                             .and_then(|e| e.last_modified_utc)
                             .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
@@ -934,8 +907,7 @@ impl CloudStreamGui {
 
                         ui.horizontal(|ui| {
                             if ui.small_button("Sync").clicked() {
-                                let _ = self.cmd_tx.send(SyncCommand::SyncSingleFolderNow(folder.clone()));
-                                self.toast_msg = Some(format!("Queued immediate sync for '{}'", folder));
+                                to_sync = Some(folder.clone());
                             }
                             if ui.small_button("×").on_hover_text("Remove from offline sync").clicked() {
                                 to_remove = Some(folder.clone());
@@ -946,14 +918,11 @@ impl CloudStreamGui {
                 });
         });
 
+        if let Some(f) = to_sync {
+            self.dispatch(UiAction::SyncSingleFolder(f), true);
+        }
         if let Some(rem) = to_remove {
-            {
-                let mut cfg = self.cfg.lock().unwrap();
-                for t in &mut cfg.bisync.tiers {
-                    t.folders.retain(|f| !f.eq_ignore_ascii_case(&rem));
-                }
-            }
-            self.persist_runtime_to_config();
+            self.dispatch(UiAction::RemoveFolder { folder: rem }, true);
         }
     }
 
@@ -966,7 +935,9 @@ impl CloudStreamGui {
         );
         ui.add_space(14.0);
 
-        let st = self.state.lock().unwrap().clone();
+        let st = self.snap.state.clone();
+        let mut chosen_perf: Option<PerformanceProfile> = None;
+        let mut chosen_pol: Option<ThermalPolicy> = None;
 
         ui.columns(2, |cols| {
             // Left: Performance Profile
@@ -982,8 +953,7 @@ impl CloudStreamGui {
                 for (p, title, desc) in profiles {
                     let selected = st.performance == p;
                     if ui.radio(selected, RichText::new(title).strong().size(14.0)).clicked() {
-                        self.state.lock().unwrap().performance = p;
-                        self.persist_runtime_to_config();
+                        chosen_perf = Some(p);
                     }
                     ui.indent(format!("perf_desc_{}", title), |ui| {
                         ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
@@ -1006,8 +976,7 @@ impl CloudStreamGui {
                 for (pol, title, desc) in policies {
                     let selected = st.thermal_policy == pol;
                     if ui.radio(selected, RichText::new(title).strong().size(14.0)).clicked() {
-                        self.state.lock().unwrap().thermal_policy = pol;
-                        self.persist_runtime_to_config();
+                        chosen_pol = Some(pol);
                     }
                     ui.indent(format!("therm_desc_{}", title), |ui| {
                         ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
@@ -1016,6 +985,13 @@ impl CloudStreamGui {
                 }
             });
         });
+
+        if let Some(p) = chosen_perf {
+            self.dispatch(UiAction::SetPerformance(p), true);
+        }
+        if let Some(pol) = chosen_pol {
+            self.dispatch(UiAction::SetThermalPolicy(pol), true);
+        }
 
         ui.add_space(12.0);
         card_frame().show(ui, |ui| {
@@ -1037,7 +1013,7 @@ impl CloudStreamGui {
         ui.label(RichText::new("Settings & Live Activity Log").size(22.0).strong());
         ui.add_space(12.0);
 
-        let cfg = self.cfg.lock().unwrap().clone();
+        let cfg = self.snap.config.clone();
         let startup_cmd = startup::get_startup_command();
 
         card_frame().show(ui, |ui| {
@@ -1083,12 +1059,12 @@ impl CloudStreamGui {
                 ui.label(RichText::new("Live Activity Log (In-RAM Ring Buffer)").size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear").clicked() {
-                        self.state.lock().unwrap().logs.clear();
+                        self.dispatch(UiAction::ClearLogs, false);
                     }
                 });
             });
             ui.add_space(6.0);
-            let logs: Vec<String> = self.state.lock().unwrap().logs.iter().cloned().collect();
+            let logs: Vec<String> = self.snap.state.logs.iter().cloned().collect();
             egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
                 if logs.is_empty() {
                     ui.label(RichText::new("No activity yet.").color(TEXT_MUTED));
@@ -1102,7 +1078,7 @@ impl CloudStreamGui {
     }
 
     fn render_about(&mut self, ui: &mut egui::Ui) {
-        let st = self.state.lock().unwrap().clone();
+        let st = self.snap.state.clone();
         let winfsp_ok = winfsp::is_winfsp_installed();
 
         // Hero Identity Card
