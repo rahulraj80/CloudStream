@@ -59,9 +59,17 @@ pub fn launch_gui(
     show_gui: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
+    let icon_rgba = include_bytes!("../assets/cloudstream_64.rgba").to_vec();
+    let icon_data = Arc::new(egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("CloudStream v{}", env!("CARGO_PKG_VERSION")))
+            .with_icon(icon_data)
             .with_inner_size([960.0, 640.0])
             .with_min_inner_size([780.0, 520.0]),
         ..Default::default()

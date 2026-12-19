@@ -152,13 +152,17 @@ pub fn run_tray_thread(
             Err(_) => return,
         };
 
+        let embedded_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default();
+
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAYICON,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: embedded_icon,
             ..Default::default()
         };
         let tip = "CloudStream — Smart Sync";
