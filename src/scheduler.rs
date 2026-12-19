@@ -1,25 +1,26 @@
 use crate::config::{AppConfig, PerformanceProfile, SyncMode, ThermalPolicy};
 use crate::rclone_backend::RcloneBackend;
 use crate::smart_sync::{SmartActivityLedger, SmartTier};
-use crate::thermal::{self, SsdThermalReading, ThermalOverrideState};
+use crate::thermal::{self, SsdThermalReading, TelemetrySample, ThermalOverrideState};
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
 
-/// Commands triggered immediately from the System Tray or CLI.
+/// Commands triggered immediately from the GUI, System Tray, or CLI.
 #[derive(Debug, Clone)]
 pub enum SyncCommand {
     SyncAllNow,
     SyncTier0Now,
     SyncNamedTierNow(String),
+    SyncSingleFolderNow(String),
 }
 
-/// Live shared runtime state read by both the Tray UI and the Scheduler.
+/// Live shared runtime state read by the GUI, System Tray, and Scheduler.
 #[derive(Debug, Clone)]
 pub struct RuntimeState {
     pub sync_mode: SyncMode,
@@ -30,6 +31,21 @@ pub struct RuntimeState {
     pub latest_thermal: Option<SsdThermalReading>,
     pub thermal_override: ThermalOverrideState,
     pub is_syncing: bool,
+    pub active_sync_folder: Option<String>,
+    /// Live disk throughput calculated from cumulative NVMe / IOCTL_DISK_PERFORMANCE counters
+    pub live_read_mb_s: f64,
+    pub live_write_mb_s: f64,
+    /// Opt-in telemetry history recording (OFF by default to stay ultra-light)
+    pub record_telemetry: bool,
+    pub history_sample_secs: u64,
+    pub history_max_points: usize,
+    pub history: VecDeque<TelemetrySample>,
+    /// Subsystem online flags for Dashboard status cards
+    pub rcd_online: bool,
+    pub winfsp_mounted: bool,
+    pub cfapi_connected: bool,
+    /// In-memory activity log ring buffer (last 200 events)
+    pub logs: VecDeque<String>,
 }
 
 impl RuntimeState {
@@ -47,7 +63,27 @@ impl RuntimeState {
             latest_thermal: None,
             thermal_override: ThermalOverrideState::Cool,
             is_syncing: false,
+            active_sync_folder: None,
+            live_read_mb_s: 0.0,
+            live_write_mb_s: 0.0,
+            record_telemetry: cfg.thermal.record_telemetry_history,
+            history_sample_secs: cfg.thermal.history_sample_secs.max(2),
+            history_max_points: cfg.thermal.history_max_points.max(60),
+            history: VecDeque::new(),
+            rcd_online: false,
+            winfsp_mounted: false,
+            cfapi_connected: false,
+            logs: VecDeque::with_capacity(200),
         }
+    }
+
+    pub fn push_log(&mut self, msg: impl Into<String>) {
+        let ts = Local::now().format("%H:%M:%S");
+        let line = format!("[{}] {}", ts, msg.into());
+        if self.logs.len() >= 200 {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
     }
 
     pub fn is_user_paused(&mut self) -> bool {
@@ -58,8 +94,8 @@ impl RuntimeState {
             if Utc::now() < until {
                 return true;
             }
-            // Timed pause has expired: auto-resume!
             self.pause_until_utc = None;
+            self.push_log("Timed sync pause expired; auto-resumed.");
             info!("Timed sync pause expired; auto-resuming sync.");
         }
         false
@@ -68,18 +104,21 @@ impl RuntimeState {
     pub fn pause_for_hours(&mut self, hours: i64) {
         self.paused_indefinitely = false;
         self.pause_until_utc = Some(Utc::now() + ChronoDuration::hours(hours));
+        self.push_log(format!("Paused sync for {} hours.", hours));
         info!("User paused sync for {} hours.", hours);
     }
 
     pub fn pause_indefinitely(&mut self) {
         self.paused_indefinitely = true;
         self.pause_until_utc = None;
+        self.push_log("Paused sync indefinitely.");
         info!("User paused sync indefinitely.");
     }
 
     pub fn resume(&mut self) {
         self.paused_indefinitely = false;
         self.pause_until_utc = None;
+        self.push_log("Resumed sync.");
         info!("User resumed sync.");
     }
 
@@ -96,8 +135,8 @@ impl RuntimeState {
         None
     }
 
-    /// Computes effective `(bwlimit, transfers)` by taking the user's PerformanceProfile
-    /// and applying Thermal Guard override ONLY when the SSD is warm or hot.
+    /// Decoupled override: applies user's PerformanceProfile when Cool,
+    /// steps down to 15 MB/s when Warm, and pauses when Hot.
     pub fn effective_speed(&self) -> Option<(&'static str, u32)> {
         match self.thermal_override {
             ThermalOverrideState::ThermalPause => None,
@@ -127,50 +166,105 @@ impl RuntimeState {
     }
 }
 
-/// Continuously polls SSD thermal state (every `poll_interval_secs`) and updates `RuntimeState`.
+/// Continuously polls SSD thermal state + calculates live disk Read/Write MB/s delta from
+/// cumulative kernel counters (zero extra disk I/O). Only appends to the history ring buffer
+/// if the user has opted into `record_telemetry = true`.
 pub async fn spawn_thermal_monitor(
     cfg: AppConfig,
     state: Arc<Mutex<RuntimeState>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let interval = Duration::from_secs(cfg.thermal.poll_interval_secs.max(5));
+    let mut last_io: Option<(Instant, u64, u64)> = None;
+
     while !shutdown.load(Ordering::Relaxed) {
         let reading = thermal::read_ssd_thermal(&cfg.thermal).ok();
-        if let Ok(mut st) = state.lock() {
-            let was_paused = st.thermal_override == ThermalOverrideState::ThermalPause;
-            let next_override = thermal::evaluate_thermal_override(
-                reading.as_ref(),
-                st.thermal_policy,
-                cfg.thermal.max_composite_temp_c,
-                was_paused,
-            );
-            if next_override != st.thermal_override {
-                info!(
-                    "Thermal Guard state changed: {:?} -> {:?} ({})",
-                    st.thermal_override,
-                    next_override,
-                    reading
-                        .as_ref()
-                        .map(|r| r.summary_line())
-                        .unwrap_or_else(|| "telemetry N/A".into())
-                );
+        let now_inst = Instant::now();
+
+        let (mut read_mb_s, mut write_mb_s) = (0.0f64, 0.0f64);
+        if let Some(ref r) = reading {
+            if let (Some(rb), Some(wb)) = (r.total_bytes_read, r.total_bytes_written) {
+                if let Some((prev_t, prev_r, prev_w)) = last_io {
+                    let dt = now_inst.duration_since(prev_t).as_secs_f64();
+                    if dt > 0.25 {
+                        read_mb_s = (rb.saturating_sub(prev_r) as f64) / (1_048_576.0 * dt);
+                        write_mb_s = (wb.saturating_sub(prev_w) as f64) / (1_048_576.0 * dt);
+                    }
+                }
+                last_io = Some((now_inst, rb, wb));
             }
-            st.latest_thermal = reading;
-            st.thermal_override = next_override;
         }
-        tokio::time::sleep(interval).await;
+
+        let sleep_secs = {
+            if let Ok(mut st) = state.lock() {
+                let was_paused = st.thermal_override == ThermalOverrideState::ThermalPause;
+                let next_override = thermal::evaluate_thermal_override(
+                    reading.as_ref(),
+                    st.thermal_policy,
+                    cfg.thermal.max_composite_temp_c,
+                    was_paused,
+                );
+                if next_override != st.thermal_override {
+                    let msg = format!(
+                        "Thermal Guard: {:?} -> {:?} ({})",
+                        st.thermal_override,
+                        next_override,
+                        reading
+                            .as_ref()
+                            .map(|r| r.compact_label())
+                            .unwrap_or_else(|| "N/A".into())
+                    );
+                    st.push_log(msg.clone());
+                    info!("{}", msg);
+                }
+
+                st.live_read_mb_s = read_mb_s;
+                st.live_write_mb_s = write_mb_s;
+                st.thermal_override = next_override;
+
+                if st.record_telemetry {
+                    if let Some(ref r) = reading {
+                        let sample = TelemetrySample {
+                            timestamp_utc: Utc::now(),
+                            composite_temp_c: r.composite_temp_c,
+                            peak_temp_c: r.peak_temp_c,
+                            read_mb_s,
+                            write_mb_s,
+                        };
+                        while st.history.len() >= st.history_max_points {
+                            st.history.pop_front();
+                        }
+                        st.history.push_back(sample);
+                    }
+                }
+
+                st.latest_thermal = reading;
+                if st.record_telemetry {
+                    st.history_sample_secs.max(2)
+                } else {
+                    cfg.thermal.poll_interval_secs.max(5)
+                }
+            } else {
+                cfg.thermal.poll_interval_secs.max(5)
+            }
+        };
+
+        // Wake early if shutdown requested
+        for _ in 0..sleep_secs {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
 /// Debounced consumer for files saved anywhere inside the CFAPI Sync Root (e.g. `C:\Users\<user>\CloudStream`).
-/// Waits `upload_debounce_secs` after the last save, then uploads just that single file via `rclone copyto`.
 pub async fn spawn_cfapi_upload_worker(
-    cfg: AppConfig,
+    cfg: Arc<Mutex<AppConfig>>,
     state: Arc<Mutex<RuntimeState>>,
     mut rx: UnboundedReceiver<String>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let debounce = Duration::from_secs(cfg.cfapi.upload_debounce_secs.max(2));
     let mut pending: HashMap<String, tokio::time::Instant> = HashMap::new();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -185,6 +279,15 @@ pub async fn spawn_cfapi_upload_worker(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
 
+        let (debounce_secs, sync_root, rclone_cfg) = {
+            let c = cfg.lock().unwrap();
+            (
+                c.cfapi.upload_debounce_secs.max(2),
+                c.cfapi.sync_root_path.clone(),
+                c.rclone.clone(),
+            )
+        };
+        let debounce = Duration::from_secs(debounce_secs);
         let now = tokio::time::Instant::now();
         let ready: Vec<String> = pending
             .iter()
@@ -206,20 +309,30 @@ pub async fn spawn_cfapi_upload_worker(
             continue;
         }
         let Some((bwlimit, _)) = speed else {
-            // Thermal Pause active — wait until SSD cools down
             continue;
         };
 
         for rel in ready {
             pending.remove(&rel);
-            let local_file = PathBuf::from(&cfg.cfapi.sync_root_path).join(rel.replace('/', "\\"));
-            let rclone_cfg = cfg.rclone.clone();
+            let local_file = PathBuf::from(&sync_root).join(rel.replace('/', "\\"));
+            let rc = rclone_cfg.clone();
             let rel_clone = rel.clone();
             let bw = bwlimit.to_string();
+            let st_clone = state.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let backend = RcloneBackend::new(rclone_cfg);
-                if let Err(e) = backend.upload_single_file(&local_file, &rel_clone, &bw) {
-                    warn!("CFAPI single-file upload warning for '{}': {}", rel_clone, e);
+                let backend = RcloneBackend::new(rc);
+                match backend.upload_single_file(&local_file, &rel_clone, &bw) {
+                    Ok(()) => {
+                        if let Ok(mut st) = st_clone.lock() {
+                            st.push_log(format!("Uploaded CFAPI file: {}", rel_clone));
+                        }
+                    }
+                    Err(e) => {
+                        warn!("CFAPI single-file upload warning for '{}': {}", rel_clone, e);
+                        if let Ok(mut st) = st_clone.lock() {
+                            st.push_log(format!("Upload warning ({}): {}", rel_clone, e));
+                        }
+                    }
                 }
             })
             .await;
@@ -227,10 +340,10 @@ pub async fn spawn_cfapi_upload_worker(
     }
 }
 
-/// Unified scheduler supporting BOTH Smart Sync (adaptive Tier 0..3) and Scheduled Sync (fixed tiers),
-/// immediate manual sync triggers from the Tray, and lazy 5-minute ledger persistence.
+/// Unified scheduler supporting Smart Sync (Tier 0..3), Scheduled Sync (fixed tiers),
+/// live config edits from GUI, immediate manual triggers, and lazy 5-minute ledger flush.
 pub async fn run_sync_orchestrator(
-    cfg: AppConfig,
+    cfg: Arc<Mutex<AppConfig>>,
     state: Arc<Mutex<RuntimeState>>,
     ledger: Arc<Mutex<SmartActivityLedger>>,
     mut cmd_rx: UnboundedReceiver<SyncCommand>,
@@ -238,26 +351,23 @@ pub async fn run_sync_orchestrator(
 ) {
     let mut last_flush = tokio::time::Instant::now();
     let mut scheduled_last_run: HashMap<String, DateTime<Utc>> = HashMap::new();
-
-    // Small boot settle delay (15s) before first automatic sweep; manual Sync Now works immediately!
     let boot_ready_at = tokio::time::Instant::now() + Duration::from_secs(15);
 
     while !shutdown.load(Ordering::Relaxed) {
-        // 1. Handle immediate manual Sync commands from Tray
         let mut immediate_cmd: Option<SyncCommand> = None;
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 immediate_cmd = cmd;
             }
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
 
         if let Some(cmd) = immediate_cmd {
-            handle_immediate_command(&cfg, &state, &ledger, cmd).await;
+            let cfg_snap = cfg.lock().unwrap().clone();
+            handle_immediate_command(&cfg_snap, &state, &ledger, cmd).await;
             continue;
         }
 
-        // 2. Lazy flush of Smart Sync activity ledger (at most once every 5 min, only if dirty)
         if last_flush.elapsed() >= Duration::from_secs(300) {
             if let Ok(mut guard) = ledger.lock() {
                 let _ = guard.flush_if_dirty();
@@ -265,34 +375,31 @@ pub async fn run_sync_orchestrator(
             last_flush = tokio::time::Instant::now();
         }
 
-        if !cfg.bisync.enabled || tokio::time::Instant::now() < boot_ready_at {
+        let cfg_snap = cfg.lock().unwrap().clone();
+        if !cfg_snap.bisync.enabled || tokio::time::Instant::now() < boot_ready_at {
             continue;
         }
 
-        // 3. Check user pause & thermal override
         let (mode, user_paused, speed) = {
             let mut st = state.lock().unwrap();
             let p = st.is_user_paused();
             let sp = st.effective_speed();
             (st.sync_mode, p, sp)
         };
-        if user_paused {
+        if user_paused || speed.is_none() {
             continue;
         }
-        let Some((bwlimit, transfers)) = speed else {
-            continue;
-        };
 
-        // 4. Execute due folders according to active mode (Smart vs Scheduled)
         match mode {
             SyncMode::Smart => {
                 let due_folders: Vec<(String, SmartTier)> = {
                     let guard = ledger.lock().unwrap();
-                    cfg.all_offline_folders()
+                    cfg_snap
+                        .all_offline_folders()
                         .into_iter()
-                        .filter(|f| guard.is_due_for_sync(f, &cfg.smart_sync))
+                        .filter(|f| guard.is_due_for_sync(f, &cfg_snap.smart_sync))
                         .map(|f| {
-                            let t = guard.compute_tier(&f, &cfg.smart_sync);
+                            let t = guard.compute_tier(&f, &cfg_snap.smart_sync);
                             (f, t)
                         })
                         .collect()
@@ -302,7 +409,6 @@ pub async fn run_sync_orchestrator(
                     if shutdown.load(Ordering::Relaxed) {
                         break;
                     }
-                    // Re-check pause & thermal guard before EVERY folder
                     let cur_speed = {
                         let mut st = state.lock().unwrap();
                         if st.is_user_paused() {
@@ -315,17 +421,13 @@ pub async fn run_sync_orchestrator(
                         break;
                     };
 
-                    info!(
-                        "Smart Sync [{}] syncing '{}'...",
-                        tier.label(),
-                        folder
-                    );
-                    sync_single_folder(&cfg, &state, &ledger, &folder, cur_bw, cur_tr).await;
+                    info!("Smart Sync [{}] syncing '{}'...", tier.label(), folder);
+                    sync_single_folder(&cfg_snap, &state, &ledger, &folder, cur_bw, cur_tr).await;
                 }
             }
             SyncMode::Scheduled => {
                 let now = Utc::now();
-                for tier in &cfg.bisync.tiers {
+                for tier in &cfg_snap.bisync.tiers {
                     let due = match scheduled_last_run.get(&tier.name) {
                         None => true,
                         Some(last) => {
@@ -335,7 +437,6 @@ pub async fn run_sync_orchestrator(
                     if !due {
                         continue;
                     }
-                    info!("Scheduled Sync running tier '{}'...", tier.name);
                     for folder in &tier.folders {
                         if shutdown.load(Ordering::Relaxed) {
                             break;
@@ -351,16 +452,15 @@ pub async fn run_sync_orchestrator(
                             warn!("Thermal Guard paused Scheduled Sync mid-cycle.");
                             break;
                         };
-                        sync_single_folder(&cfg, &state, &ledger, folder, cur_bw, cur_tr).await;
+                        sync_single_folder(&cfg_snap, &state, &ledger, folder, cur_bw, cur_tr)
+                            .await;
                     }
                     scheduled_last_run.insert(tier.name.clone(), Utc::now());
                 }
             }
         }
-        let _ = (bwlimit, transfers);
     }
 
-    // Final clean flush of smart activity state on shutdown
     if let Ok(mut guard) = ledger.lock() {
         let _ = guard.flush_if_dirty();
     }
@@ -377,6 +477,9 @@ async fn handle_immediate_command(
         st.effective_speed()
     };
     let Some((bwlimit, transfers)) = speed else {
+        if let Ok(mut st) = state.lock() {
+            st.push_log("Sync Now deferred by Thermal Guard (SSD hot).");
+        }
         warn!("Manual Sync Now deferred by Thermal Guard (SSD too hot!).");
         return;
     };
@@ -397,14 +500,25 @@ async fn handle_immediate_command(
             .filter(|t| t.name.eq_ignore_ascii_case(&name))
             .flat_map(|t| t.folders.clone())
             .collect(),
+        SyncCommand::SyncSingleFolderNow(folder) => vec![folder],
     };
 
     if folders.is_empty() {
-        info!("Sync Immediately: no folders matched target.");
+        if let Ok(mut st) = state.lock() {
+            st.push_log("Sync Immediately: no folders matched.");
+        }
         return;
     }
 
-    info!("Sync Immediately triggered for {} folder(s)...", folders.len());
+    if let Ok(mut st) = state.lock() {
+        st.push_log(format!(
+            "Sync Immediately started ({} folder(s), bwlimit={}, transfers={})",
+            folders.len(),
+            bwlimit,
+            transfers
+        ));
+    }
+
     for folder in folders {
         sync_single_folder(cfg, state, ledger, &folder, bwlimit, transfers).await;
     }
@@ -420,6 +534,7 @@ pub async fn sync_single_folder(
 ) {
     if let Ok(mut st) = state.lock() {
         st.is_syncing = true;
+        st.active_sync_folder = Some(folder.to_string());
     }
 
     let rclone_cfg = cfg.rclone.clone();
@@ -435,23 +550,23 @@ pub async fn sync_single_folder(
 
     if let Ok(mut st) = state.lock() {
         st.is_syncing = false;
-    }
-
-    match res {
-        Ok(Ok(())) => {
-            if let Ok(mut guard) = ledger.lock() {
-                guard.mark_synced(folder);
-            }
+        st.active_sync_folder = None;
+        match &res {
+            Ok(Ok(())) => st.push_log(format!("Synced '{}'", folder)),
+            Ok(Err(e)) => st.push_log(format!("Sync warning '{}': {}", folder, e)),
+            Err(e) => st.push_log(format!("Sync task error '{}': {}", folder, e)),
         }
-        Ok(Err(e)) => warn!("Bisync error on '{}': {}", folder, e),
-        Err(e) => warn!("Bisync task join error on '{}': {}", folder, e),
     }
 
-    // Brief cool-down pause between folders to keep SSD controller temperature steady
+    if let Ok(Ok(())) = res {
+        if let Ok(mut guard) = ledger.lock() {
+            guard.mark_synced(folder);
+        }
+    }
+
     tokio::time::sleep(Duration::from_secs(2)).await;
 }
 
-/// Helper for one-shot CLI `cloudstream sync-now`.
 pub async fn run_cli_sync_now(cfg: &AppConfig, tier_filter: &str) {
     let state = Arc::new(Mutex::new(RuntimeState::from_config(cfg)));
     if let Ok(r) = thermal::read_ssd_thermal(&cfg.thermal) {

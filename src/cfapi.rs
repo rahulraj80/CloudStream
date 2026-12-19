@@ -23,7 +23,8 @@ use windows::Win32::Storage::CloudFilters::{
     CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
     CF_PLACEHOLDER_CREATE_INFO, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
     CF_POPULATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY_PRIMARY,
-    CF_REGISTER_FLAG_UPDATE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+    CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES,
+    CF_SYNC_REGISTRATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
@@ -84,15 +85,23 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
             windows::Win32::Storage::CloudFilters::CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
     };
 
-    unsafe {
+    let reg_res = unsafe {
         CfRegisterSyncRoot(
             PCWSTR(root_w.as_ptr()),
             &reg,
             &policies,
-            CF_REGISTER_FLAG_UPDATE,
+            CF_REGISTER_FLAG_NONE,
         )
-    }
-    .map_err(|e| anyhow!("CfRegisterSyncRoot failed for {}: {}", cfg.sync_root_path, e))?;
+        .or_else(|_| {
+            CfRegisterSyncRoot(
+                PCWSTR(root_w.as_ptr()),
+                &reg,
+                &policies,
+                CF_REGISTER_FLAG_UPDATE,
+            )
+        })
+    };
+    reg_res.map_err(|e| anyhow!("CfRegisterSyncRoot failed for {}: {}", cfg.sync_root_path, e))?;
 
     info!(
         "Registered Windows Cloud Files Sync Root at {} ({})",

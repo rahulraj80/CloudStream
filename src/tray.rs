@@ -15,41 +15,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const TIMER_TOOLTIP_ID: usize = 1;
 
-// Sync Immediately commands
+const CMD_OPEN_GUI: usize = 1001;
+
 const CMD_SYNC_ALL: usize = 1101;
 const CMD_SYNC_TIER0: usize = 1102;
 const CMD_SYNC_TIER1: usize = 1103;
 const CMD_SYNC_TIER2: usize = 1104;
 
-// Pause Sync commands (OneDrive-style)
 const CMD_PAUSE_2H: usize = 1201;
 const CMD_PAUSE_8H: usize = 1202;
 const CMD_PAUSE_24H: usize = 1203;
 const CMD_PAUSE_INDEF: usize = 1204;
 const CMD_RESUME: usize = 1205;
 
-// Sync Mode commands
 const CMD_MODE_SMART: usize = 1301;
 const CMD_MODE_SCHEDULED: usize = 1302;
 
-// Decoupled Performance Profile commands
 const CMD_PERF_QUIET: usize = 1401;
 const CMD_PERF_NORMAL: usize = 1402;
 const CMD_PERF_FULL: usize = 1403;
 
-// Decoupled Thermal Guard Policy commands (overrides Performance when hot)
 const CMD_THERM_CONSERVATIVE: usize = 1501;
 const CMD_THERM_BALANCED: usize = 1502;
 const CMD_THERM_RELAXED: usize = 1503;
 const CMD_THERM_OFF: usize = 1504;
 
-// Quick Open & Exit
 const CMD_OPEN_CFAPI: usize = 1601;
 const CMD_OPEN_WINFSP: usize = 1602;
 const CMD_OPEN_OFFLINE: usize = 1603;
@@ -63,6 +60,7 @@ struct TrayContext {
     config_path: String,
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
+    show_gui: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -72,7 +70,7 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn open_path(path: &str) {
+pub fn open_path_in_shell(path: &str) {
     let op = to_wide("open");
     let target = to_wide(path);
     unsafe {
@@ -103,8 +101,6 @@ fn update_tooltip(hwnd: HWND, tip: &str) {
     }
 }
 
-/// Runs a lightweight native Win32 system tray icon with Smart Sync, Pause, Sync Now,
-/// and decoupled Performance + Thermal Guard controls.
 pub fn run_tray_thread(
     cfapi_path: String,
     winfsp_drive: String,
@@ -112,6 +108,7 @@ pub fn run_tray_thread(
     config_path: String,
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
+    show_gui: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || unsafe {
@@ -122,11 +119,12 @@ pub fn run_tray_thread(
             config_path,
             state,
             cmd_tx,
+            show_gui,
             shutdown,
         });
 
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
-        let class_name = to_wide("CloudStreamTrayClassV2");
+        let class_name = to_wide("CloudStreamTrayClassV3");
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
@@ -168,10 +166,8 @@ pub fn run_tray_thread(
             nid.szTip[i] = ch;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-
-        // Refresh tray hover tooltip every 10 seconds with live SSD temp & pause timer
-        let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, 10_000, None);
-        info!("System tray icon initialized (Smart Sync + Pause + Decoupled Thermal/Perf).");
+        let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, 5_000, None);
+        info!("System tray icon initialized.");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
@@ -192,14 +188,25 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TIMER if wparam.0 == TIMER_TOOLTIP_ID => {
             if let Some(ctx) = TRAY_CTX.get() {
+                if ctx.shutdown.load(Ordering::Relaxed) {
+                    PostQuitMessage(0);
+                    return LRESULT(0);
+                }
                 if let Ok(st) = ctx.state.lock() {
                     update_tooltip(hwnd, &st.tooltip_text());
                 }
             }
             LRESULT(0)
         }
-        WM_TRAYICON if lparam.0 as u32 == WM_RBUTTONUP => {
-            show_context_menu(hwnd);
+        WM_TRAYICON => {
+            let ev = lparam.0 as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                if let Some(ctx) = TRAY_CTX.get() {
+                    ctx.show_gui.store(true, Ordering::Relaxed);
+                }
+            } else if ev == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -221,12 +228,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     let Ok(menu) = CreatePopupMenu() else { return };
 
-    // Header line (greyed status readout)
+    let open_gui = to_wide("Open CloudStream Dashboard");
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_GUI, PCWSTR(open_gui.as_ptr()));
     let hdr = to_wide(&st.tooltip_text());
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(hdr.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // 1. Sync Immediately submenu
     if let Ok(sub_sync) = CreatePopupMenu() {
         let s_all = to_wide("Sync All Offline Folders Now");
         let s_t0 = to_wide("Sync Tier 0 (Hot / Active) Now");
@@ -240,7 +247,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_POPUP, sub_sync.0 as usize, PCWSTR(lbl.as_ptr()));
     }
 
-    // 2. Pause Sync submenu (OneDrive-style)
     if let Ok(sub_pause) = CreatePopupMenu() {
         let p2 = to_wide("Pause for 2 Hours");
         let p8 = to_wide("Pause for 8 Hours");
@@ -261,7 +267,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_POPUP, sub_pause.0 as usize, PCWSTR(lbl.as_ptr()));
     }
 
-    // 3. Sync Mode submenu (Smart Sync vs Scheduled Sync)
     if let Ok(sub_mode) = CreatePopupMenu() {
         let m_smart = to_wide("Smart Sync (Adaptive: 5m / 30m / 2h / 12h)");
         let m_sched = to_wide("Scheduled Sync (Fixed Tiers)");
@@ -273,7 +278,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_POPUP, sub_mode.0 as usize, PCWSTR(lbl.as_ptr()));
     }
 
-    // 4. Decoupled Performance Profile submenu (speed when cool)
     if let Ok(sub_perf) = CreatePopupMenu() {
         let q = to_wide("Quiet (15 MB/s, 1 transfer)");
         let n = to_wide("Normal (40 MB/s, 2 transfers)");
@@ -288,11 +292,10 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_POPUP, sub_perf.0 as usize, PCWSTR(lbl.as_ptr()));
     }
 
-    // 5. Decoupled Thermal Guard submenu (overrides Performance when warm/hot)
     if let Ok(sub_therm) = CreatePopupMenu() {
         let live_txt = match &st.latest_thermal {
             Some(r) => format!("Live: {} | {}", r.compact_label(), st.thermal_override.label()),
-            None => "Live: N/A (run thermal-daemon for non-admin)".into(),
+            None => "Live: N/A (install Thermal Daemon)".into(),
         };
         let live_w = to_wide(&live_txt);
         let _ = AppendMenuW(sub_therm, MF_STRING | MF_GRAYED, 0, PCWSTR(live_w.as_ptr()));
@@ -319,7 +322,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Quick Open & Exit
     let o1 = to_wide("Open CloudStream Folder (CFAPI)");
     let o2 = to_wide("Open Virtual Drive (WinFsp O:)");
     let o3 = to_wide("Open Offline Folder");
@@ -353,6 +355,9 @@ unsafe fn show_context_menu(hwnd: HWND) {
 fn handle_menu_command(hwnd: HWND, cmd: usize) {
     let Some(ctx) = TRAY_CTX.get() else { return };
     match cmd {
+        CMD_OPEN_GUI => {
+            ctx.show_gui.store(true, Ordering::Relaxed);
+        }
         CMD_SYNC_ALL => {
             let _ = ctx.cmd_tx.send(SyncCommand::SyncAllNow);
         }
@@ -398,65 +403,66 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
         CMD_MODE_SMART => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.sync_mode = SyncMode::Smart;
-                info!("Switched to Smart Sync mode.");
+                st.push_log("Switched to Smart Sync mode.");
                 update_tooltip(hwnd, &st.tooltip_text());
             }
         }
         CMD_MODE_SCHEDULED => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.sync_mode = SyncMode::Scheduled;
-                info!("Switched to Scheduled Sync mode.");
+                st.push_log("Switched to Scheduled Sync mode.");
                 update_tooltip(hwnd, &st.tooltip_text());
             }
         }
         CMD_PERF_QUIET => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.performance = PerformanceProfile::Quiet;
-                info!("Performance profile set to Quiet.");
+                st.push_log("Performance set to Quiet (15 MB/s).");
             }
         }
         CMD_PERF_NORMAL => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.performance = PerformanceProfile::Normal;
-                info!("Performance profile set to Normal.");
+                st.push_log("Performance set to Normal (40 MB/s).");
             }
         }
         CMD_PERF_FULL => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.performance = PerformanceProfile::FullSpeed;
-                info!("Performance profile set to Full Speed.");
+                st.push_log("Performance set to Full Speed.");
             }
         }
         CMD_THERM_CONSERVATIVE => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Conservative;
-                info!("Thermal Guard set to Conservative.");
+                st.push_log("Thermal Guard set to Conservative.");
             }
         }
         CMD_THERM_BALANCED => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Balanced;
-                info!("Thermal Guard set to Balanced.");
+                st.push_log("Thermal Guard set to Balanced.");
             }
         }
         CMD_THERM_RELAXED => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Relaxed;
-                info!("Thermal Guard set to Relaxed.");
+                st.push_log("Thermal Guard set to Relaxed.");
             }
         }
         CMD_THERM_OFF => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Off;
-                info!("Thermal Guard turned Off.");
+                st.push_log("Thermal Guard disabled.");
             }
         }
-        CMD_OPEN_CFAPI => open_path(&ctx.cfapi_path),
-        CMD_OPEN_WINFSP => open_path(&format!("{}\\", ctx.winfsp_drive.trim_end_matches('\\'))),
-        CMD_OPEN_OFFLINE => open_path(&ctx.offline_root),
-        CMD_OPEN_CONFIG => open_path(&ctx.config_path),
+        CMD_OPEN_CFAPI => open_path_in_shell(&ctx.cfapi_path),
+        CMD_OPEN_WINFSP => open_path_in_shell(&format!("{}\\", ctx.winfsp_drive.trim_end_matches('\\'))),
+        CMD_OPEN_OFFLINE => open_path_in_shell(&ctx.offline_root),
+        CMD_OPEN_CONFIG => open_path_in_shell(&ctx.config_path),
         CMD_EXIT => {
             ctx.shutdown.store(true, Ordering::Relaxed);
+            ctx.show_gui.store(true, Ordering::Relaxed);
             unsafe { PostQuitMessage(0) };
         }
         _ => {}

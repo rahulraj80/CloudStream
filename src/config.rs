@@ -201,10 +201,25 @@ pub struct ThermalConfig {
     /// Optional shared JSON telemetry file written by `cloudstream thermal-daemon` for non-admin sessions
     #[serde(default = "default_shared_thermal_path")]
     pub shared_telemetry_path: String,
+    /// Opt-in live recording of SSD temperature & disk throughput history (OFF by default to stay ultra-light)
+    #[serde(default)]
+    pub record_telemetry_history: bool,
+    /// Sample interval (seconds) when live telemetry recording is enabled (default 5s)
+    #[serde(default = "default_history_sample_secs")]
+    pub history_sample_secs: u64,
+    /// Maximum in-RAM samples retained in the ring buffer (default 720 = 1h at 5s)
+    #[serde(default = "default_history_max_points")]
+    pub history_max_points: usize,
 }
 
 fn default_shared_thermal_path() -> String {
     r"C:\ProgramData\CloudStream\thermal.json".to_string()
+}
+fn default_history_sample_secs() -> u64 {
+    5
+}
+fn default_history_max_points() -> usize {
+    720
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +372,9 @@ impl AppConfig {
                 max_composite_temp_c: 62,
                 poll_interval_secs: 15,
                 shared_telemetry_path: default_shared_thermal_path(),
+                record_telemetry_history: false,
+                history_sample_secs: default_history_sample_secs(),
+                history_max_points: default_history_max_points(),
             },
             smart_sync: SmartSyncConfig::default(),
             bisync: BisyncConfig {

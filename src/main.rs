@@ -1,5 +1,6 @@
 mod cfapi;
 mod config;
+mod gui;
 mod rclone_backend;
 mod scheduler;
 mod smart_sync;
@@ -26,7 +27,7 @@ use winfsp::WinFspMount;
 #[command(
     name = "cloudstream",
     version,
-    about = "Lightweight Rust Windows Cloud Files API (CFAPI) + WinFsp + unmodified rclone streaming engine with Smart Sync & universal SSD thermal guard"
+    about = "Lightweight Rust Windows Cloud Files API (CFAPI) + WinFsp + unmodified rclone streaming engine with native GUI, Smart Sync & universal SSD thermal guard"
 )]
 struct Cli {
     /// Optional custom path to cloudstream.toml
@@ -34,26 +35,32 @@ struct Cli {
     config: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the full CloudStream daemon (rclone rcd + CFAPI + WinFsp + Smart Sync + Thermal Guard + Tray)
+    /// Run CloudStream with full native GUI + System Tray + background cloud engines (default when launched with no arguments)
     Run {
+        /// Run headless in System Tray only (do not open the GUI window)
+        #[arg(long)]
+        no_gui: bool,
         /// Disable system tray icon (headless console mode)
         #[arg(long)]
         no_tray: bool,
+        /// Start minimized quietly in the System Tray (used for Windows login startup)
+        #[arg(long)]
+        minimized: bool,
     },
     /// Generate or display the default cloudstream.toml configuration file
     InitConfig,
     /// Show system & CloudStream status (rclone, WinFsp, CFAPI root, Startup, SSD temp)
     Status,
-    /// Read live SSD temperature & health across NVMe SMART / Windows Storage Temperature / Shared Telemetry
+    /// Read live SSD temperature, throughput & health across NVMe SMART / Windows Storage Temp / Shared Telemetry
     Temp,
     /// Show Smart Sync adaptive tiers, recent touches, and next due sync for every offline folder
     SmartStatus,
-    /// Lightweight elevated telemetry publisher: writes live SSD temps to ProgramData for non-admin tray sessions
+    /// Lightweight elevated telemetry publisher: writes live SSD temps + I/O counters to ProgramData for non-admin sessions
     ThermalDaemon,
     /// Register the Windows Cloud Files API (CldFlt) Sync Root and populate top-level placeholders
     RegisterRoot,
@@ -83,8 +90,14 @@ enum StartupAction {
     Status,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn detach_console_if_gui() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Console::FreeConsole();
+    }
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -94,8 +107,17 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(AppConfig::default_config_path);
+    let command = cli.command.unwrap_or(Commands::Run {
+        no_gui: false,
+        no_tray: false,
+        minimized: false,
+    });
 
-    match cli.command {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    match command {
         Commands::InitConfig => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
             println!("Configuration ready at: {}", cfg_path.display());
@@ -134,9 +156,7 @@ async fn main() -> Result<()> {
                     );
                     println!("Guard Decision : {}", ov.label());
                 }
-                Err(e) => {
-                    println!("{}", e);
-                }
+                Err(e) => println!("{}", e),
             }
         }
 
@@ -182,34 +202,36 @@ async fn main() -> Result<()> {
 
         Commands::ThermalDaemon => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
-            info!(
-                "Starting CloudStream Thermal Telemetry Daemon -> {}",
-                cfg.thermal.shared_telemetry_path
-            );
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let sh = shutdown.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                sh.store(true, Ordering::Relaxed);
-            });
+            rt.block_on(async move {
+                info!(
+                    "Starting CloudStream Thermal Telemetry Daemon -> {}",
+                    cfg.thermal.shared_telemetry_path
+                );
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let sh = shutdown.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    sh.store(true, Ordering::Relaxed);
+                });
 
-            let interval = std::time::Duration::from_secs(cfg.thermal.poll_interval_secs.max(5));
-            while !shutdown.load(Ordering::Relaxed) {
-                match thermal::read_nvme_smart_direct(cfg.thermal.drive_index)
-                    .or_else(|_| thermal::read_windows_storage_temp_direct(cfg.thermal.drive_index))
-                {
-                    Ok(reading) => {
-                        if let Err(e) = thermal::write_shared_telemetry(
-                            &cfg.thermal.shared_telemetry_path,
-                            &reading,
-                        ) {
-                            warn!("Failed writing shared thermal telemetry: {}", e);
+                let interval = std::time::Duration::from_secs(5);
+                while !shutdown.load(Ordering::Relaxed) {
+                    match thermal::read_nvme_smart_direct(cfg.thermal.drive_index).or_else(|_| {
+                        thermal::read_windows_storage_temp_direct(cfg.thermal.drive_index)
+                    }) {
+                        Ok(reading) => {
+                            if let Err(e) = thermal::write_shared_telemetry(
+                                &cfg.thermal.shared_telemetry_path,
+                                &reading,
+                            ) {
+                                warn!("Failed writing shared thermal telemetry: {}", e);
+                            }
                         }
+                        Err(e) => warn!("Thermal probe read failed: {}", e),
                     }
-                    Err(e) => warn!("Thermal probe read failed: {}", e),
+                    tokio::time::sleep(interval).await;
                 }
-                tokio::time::sleep(interval).await;
-            }
+            });
         }
 
         Commands::Status => {
@@ -221,6 +243,14 @@ async fn main() -> Result<()> {
             println!("Sync Mode      : {:?}", cfg.smart_sync.mode);
             println!("Performance    : {}", cfg.performance.profile.label());
             println!("Thermal Guard  : {}", cfg.thermal.policy.label());
+            println!(
+                "Telemetry Rec  : {}",
+                if cfg.thermal.record_telemetry_history {
+                    "ON"
+                } else {
+                    "OFF (default)"
+                }
+            );
             println!(
                 "Official rclone: {} (exists={})",
                 cfg.rclone.binary_path,
@@ -255,15 +285,19 @@ async fn main() -> Result<()> {
 
         Commands::RegisterRoot => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
-            let mut backend = RcloneBackend::new(cfg.rclone.clone());
-            backend.start_rcd().await?;
-            cfapi::register_sync_root(&cfg.cfapi)?;
-            let count =
-                cfapi::populate_directory(&cfg.cfapi, &backend, &cfg.cfapi.root_subpath).await?;
-            println!(
-                "CFAPI Sync Root ready at {} ({} top-level cloud placeholders populated).",
-                cfg.cfapi.sync_root_path, count
-            );
+            rt.block_on(async {
+                let mut backend = RcloneBackend::new(cfg.rclone.clone());
+                backend.start_rcd().await?;
+                cfapi::register_sync_root(&cfg.cfapi)?;
+                let count =
+                    cfapi::populate_directory(&cfg.cfapi, &backend, &cfg.cfapi.root_subpath)
+                        .await?;
+                println!(
+                    "CFAPI Sync Root ready at {} ({} top-level cloud placeholders populated).",
+                    cfg.cfapi.sync_root_path, count
+                );
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
 
         Commands::UnregisterRoot => {
@@ -284,7 +318,7 @@ async fn main() -> Result<()> {
 
         Commands::SyncNow { tier } => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
-            scheduler::run_cli_sync_now(&cfg, &tier).await;
+            rt.block_on(scheduler::run_cli_sync_now(&cfg, &tier));
         }
 
         Commands::Startup { action } => match action {
@@ -304,94 +338,142 @@ async fn main() -> Result<()> {
             }
         },
 
-        Commands::Run { no_tray } => {
+        Commands::Run {
+            no_gui,
+            no_tray,
+            minimized,
+        } => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
-            info!("Starting CloudStream v{}...", env!("CARGO_PKG_VERSION"));
-
+            let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
             let state = Arc::new(Mutex::new(RuntimeState::from_config(&cfg)));
             let ledger = Arc::new(Mutex::new(SmartActivityLedger::load_or_init(&cfg)));
             let shutdown = Arc::new(AtomicBool::new(false));
+            let show_gui = Arc::new(AtomicBool::new(!minimized));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
-            // 1. Start unmodified official rclone rcd backend
-            let mut backend = RcloneBackend::new(cfg.rclone.clone());
-            backend.start_rcd().await?;
+            state
+                .lock()
+                .unwrap()
+                .push_log(format!("CloudStream v{} started.", env!("CARGO_PKG_VERSION")));
 
-            // 2. Start WinFsp virtual drive mount (if enabled)
-            let mut winfsp_mount = WinFspMount::new(cfg.rclone.clone(), cfg.winfsp.clone());
-            if cfg.winfsp.enabled {
-                if let Err(e) = winfsp_mount.start() {
-                    warn!("WinFsp mount skipped: {}", e);
-                }
-            }
+            // Start background async engines inside the Tokio runtime
+            let bg_cfg = cfg_shared.clone();
+            let bg_state = state.clone();
+            let bg_ledger = ledger.clone();
+            let bg_shutdown = shutdown.clone();
+            let rt_handle = rt.handle().clone();
 
-            // 3. Connect Windows Cloud Files API (CldFlt) Sync Root + passive single-file upload watcher
-            let _cfapi_conn = if cfg.cfapi.enabled {
-                match cfapi::CfApiConnection::connect(
-                    &cfg.cfapi,
-                    backend.base_url().to_string(),
-                    backend.remote_name().to_string(),
-                    tokio::runtime::Handle::current(),
-                ) {
-                    Ok(conn) => {
-                        if let Err(e) =
-                            cfapi::populate_directory(&cfg.cfapi, &backend, &cfg.cfapi.root_subpath)
-                                .await
-                        {
-                            warn!("Initial CFAPI placeholder population warning: {}", e);
+            let (mut backend, mut winfsp_mount, _cfapi_conn) = rt.block_on(async {
+                let mut backend = RcloneBackend::new(cfg.rclone.clone());
+                match backend.start_rcd().await {
+                    Ok(()) => {
+                        if let Ok(mut st) = bg_state.lock() {
+                            st.rcd_online = true;
+                            st.push_log("rclone rcd online.");
                         }
-                        if cfg.cfapi.upload_watcher_enabled {
-                            let (up_tx, up_rx) = mpsc::unbounded_channel();
-                            smart_sync::spawn_cfapi_upload_watcher(
-                                cfg.cfapi.sync_root_path.clone(),
-                                up_tx,
-                                shutdown.clone(),
-                            );
-                            tokio::spawn(scheduler::spawn_cfapi_upload_worker(
-                                cfg.clone(),
-                                state.clone(),
-                                up_rx,
-                                shutdown.clone(),
-                            ));
-                        }
-                        Some(conn)
                     }
                     Err(e) => {
-                        warn!("CFAPI Sync Root connection warning: {}", e);
-                        None
+                        warn!("rclone rcd startup warning: {}", e);
+                        if let Ok(mut st) = bg_state.lock() {
+                            st.push_log(format!("rclone rcd warning: {}", e));
+                        }
                     }
                 }
-            } else {
-                None
-            };
 
-            // 4. Start Smart Sync passive ReadDirectoryChangesW watcher on offline_root (0% idle CPU/disk)
-            if cfg.bisync.enabled {
-                smart_sync::spawn_offline_activity_watcher(
-                    cfg.bisync.offline_root.clone(),
-                    cfg.all_offline_folders(),
-                    ledger.clone(),
-                    shutdown.clone(),
-                );
-            }
+                let mut winfsp_mount = WinFspMount::new(cfg.rclone.clone(), cfg.winfsp.clone());
+                if cfg.winfsp.enabled {
+                    match winfsp_mount.start() {
+                        Ok(()) => {
+                            if let Ok(mut st) = bg_state.lock() {
+                                st.winfsp_mounted = true;
+                                st.push_log(format!("WinFsp drive {} ready.", cfg.winfsp.drive_letter));
+                            }
+                        }
+                        Err(e) => {
+                            warn!("WinFsp mount warning: {}", e);
+                            if let Ok(mut st) = bg_state.lock() {
+                                st.push_log(format!("WinFsp warning: {}", e));
+                            }
+                        }
+                    }
+                }
 
-            // 5. Start Universal SSD Thermal Guard monitor
-            tokio::spawn(scheduler::spawn_thermal_monitor(
-                cfg.clone(),
-                state.clone(),
-                shutdown.clone(),
-            ));
+                let cfapi_conn = if cfg.cfapi.enabled {
+                    match cfapi::CfApiConnection::connect(
+                        &cfg.cfapi,
+                        backend.base_url().to_string(),
+                        backend.remote_name().to_string(),
+                        rt_handle.clone(),
+                    ) {
+                        Ok(conn) => {
+                            if let Ok(mut st) = bg_state.lock() {
+                                st.cfapi_connected = true;
+                                st.push_log(format!("CFAPI Sync Root connected at {}", cfg.cfapi.sync_root_path));
+                            }
+                            if let Err(e) = cfapi::populate_directory(
+                                &cfg.cfapi,
+                                &backend,
+                                &cfg.cfapi.root_subpath,
+                            )
+                            .await
+                            {
+                                warn!("Initial CFAPI placeholder warning: {}", e);
+                            }
+                            if cfg.cfapi.upload_watcher_enabled {
+                                let (up_tx, up_rx) = mpsc::unbounded_channel();
+                                smart_sync::spawn_cfapi_upload_watcher(
+                                    cfg.cfapi.sync_root_path.clone(),
+                                    up_tx,
+                                    bg_shutdown.clone(),
+                                );
+                                tokio::spawn(scheduler::spawn_cfapi_upload_worker(
+                                    bg_cfg.clone(),
+                                    bg_state.clone(),
+                                    up_rx,
+                                    bg_shutdown.clone(),
+                                ));
+                            }
+                            Some(conn)
+                        }
+                        Err(e) => {
+                            warn!("CFAPI Sync Root warning: {}", e);
+                            if let Ok(mut st) = bg_state.lock() {
+                                st.push_log(format!("CFAPI note: {}", e));
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
 
-            // 6. Start unified Smart Sync / Scheduled Sync orchestrator
-            tokio::spawn(scheduler::run_sync_orchestrator(
-                cfg.clone(),
-                state.clone(),
-                ledger.clone(),
-                cmd_rx,
-                shutdown.clone(),
-            ));
+                if cfg.bisync.enabled {
+                    smart_sync::spawn_offline_activity_watcher(
+                        cfg.bisync.offline_root.clone(),
+                        cfg.all_offline_folders(),
+                        bg_ledger.clone(),
+                        bg_shutdown.clone(),
+                    );
+                }
 
-            // 7. Start native Win32 system tray icon
+                tokio::spawn(scheduler::spawn_thermal_monitor(
+                    cfg.clone(),
+                    bg_state.clone(),
+                    bg_shutdown.clone(),
+                ));
+
+                tokio::spawn(scheduler::run_sync_orchestrator(
+                    bg_cfg.clone(),
+                    bg_state.clone(),
+                    bg_ledger.clone(),
+                    cmd_rx,
+                    bg_shutdown.clone(),
+                ));
+
+                (backend, winfsp_mount, cfapi_conn)
+            });
+
+            // Launch native Win32 System Tray
             if !no_tray {
                 tray::run_tray_thread(
                     cfg.cfapi.sync_root_path.clone(),
@@ -399,23 +481,36 @@ async fn main() -> Result<()> {
                     cfg.bisync.offline_root.clone(),
                     cfg_path.to_string_lossy().into_owned(),
                     state.clone(),
-                    cmd_tx,
+                    cmd_tx.clone(),
+                    show_gui.clone(),
                     shutdown.clone(),
                 );
             }
 
-            // 8. Wait for Ctrl+C or Tray Exit
-            let sh = shutdown.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                sh.store(true, Ordering::Relaxed);
-            });
-
-            while !shutdown.load(Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if no_gui {
+                let sh = shutdown.clone();
+                rt.spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    sh.store(true, Ordering::Relaxed);
+                });
+                while !shutdown.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            } else {
+                // Hide console window when running as first-class desktop GUI app
+                detach_console_if_gui();
+                let _ = gui::launch_gui(
+                    cfg_shared,
+                    cfg_path,
+                    state,
+                    ledger,
+                    cmd_tx,
+                    show_gui,
+                    shutdown.clone(),
+                );
+                shutdown.store(true, Ordering::Relaxed);
             }
 
-            info!("CloudStream shutting down cleanly...");
             winfsp_mount.stop();
             backend.stop();
         }

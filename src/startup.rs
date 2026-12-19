@@ -13,10 +13,10 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Registers `cloudstream.exe run` in HKCU\...\Run so CloudStream replaces legacy VBS scripts.
+/// Registers `cloudstream.exe run --minimized` in HKCU\...\Run so CloudStream starts quietly in the tray.
 pub fn enable_startup() -> Result<String> {
     let exe: PathBuf = std::env::current_exe()?;
-    let cmd = format!("\"{}\" run", exe.display());
+    let cmd = format!("\"{}\" run --minimized", exe.display());
 
     let subkey_w = to_wide(RUN_KEY);
     let name_w = to_wide(VALUE_NAME);

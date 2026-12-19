@@ -14,6 +14,8 @@ Official desktop cloud sync clients (like Microsoft OneDrive) can consume **2+ G
 
 **CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native Windows integration layer in a single lightweight Rust binary:
 
+- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 5-tab dashboard (Overview, Temp & Throughput Graph, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs) that minimizes quietly to the system tray at **0% CPU/GPU**
+- **Optional Live Temp & Throughput History Graph (OFF by default)** — plots SSD Controller/NAND temperatures alongside live Read/Write MB/s using a ~34 KB in-RAM ring buffer and **0 extra disk I/O**, with CSV export
 - **~50 MB total RAM** (vs 2+ GB) and **0% idle CPU / 0 idle disk IOPS**
 - **Native Windows Cloud Files API (`CldFlt`)** Explorer placeholders + on-demand chunked streaming + native `Pin` (*Always keep on this device*) / `Unpin` (*Free up space*)
 - **Integrated WinFsp Virtual Drive (`O:\`)** in `--network-mode` with strict cache caps (prevents Windows Search Indexer & Defender from crawling cold archives)
@@ -88,14 +90,14 @@ Different SSD brands expose temperatures differently (for example, Samsung NVMe 
 2. **Protocol-Agnostic Windows `StorageDeviceTemperatureProperty` (`PropertyId 54`)** — works across **SATA, SAS, NVMe, and USB-UASP** SSDs via Windows' built-in storage driver.
 3. **Shared Telemetry Bridge (`cloudstream thermal-daemon`)** — because raw `\\.\PhysicalDrive0` IOCTLs require Administrator rights on Windows while desktop tray apps run non-elevated, an optional lightweight elevated `thermal-daemon` publishes live readings to `C:\ProgramData\CloudStream\thermal.json` for your normal user session. If unavailable on a VM or unsupported controller, Thermal Guard gracefully enters standby without blocking sync.
 
-### 4. Native Win32 System Tray
-Hover for live status (`CloudStream — Smart Sync | SSD NAND 36°C / Ctrl 50°C` or `Paused until 14:30`). Right-click for:
-- **Sync Immediately ▸** All Offline Folders / Tier 0 (Hot) / Tier 1 / Tier 2
-- **Pause Sync ▸** 2 Hours / 8 Hours / 24 Hours / Indefinitely / Resume Now
-- **Sync Mode ▸** Smart Sync / Scheduled Sync
-- **Performance (When Cool) ▸** Quiet / Normal / Full Speed
-- **Thermal Guard (Overrides Speed) ▸** Live sensor readout + Conservative / Balanced / Relaxed / Off
-- **Quick Open ▸** CloudStream (CFAPI), Virtual Drive (`O:`), Offline Folder, `cloudstream.toml`, Exit
+### 4. First-Class Native GUI & System Tray
+Launching `cloudstream.exe` (or clicking **CloudStream** in the Start Menu / left-clicking the tray icon) opens the native dark-mode dashboard:
+- **Dashboard:** Live SSD Controller/NAND temps, wear/spare health bar, `Sync All Now`, OneDrive-style `Pause (2h / 8h / 24h / Indefinite)` + `Resume`, and quick-open buttons for `O:\`, CFAPI, and Offline folders.
+- **Temp & Throughput Graph *(Opt-in, OFF by default)*:** Toggle `Record Live History` to chart SSD temperatures (with Soft-Throttle & Thermal Pause guide lines) directly above Read/Write MB/s throughput bars. Powered by cumulative NVMe SMART / `IOCTL_DISK_PERFORMANCE` kernel counters (~34 KB RAM, 0 extra disk I/O), with one-click CSV export.
+- **Smart Sync & Folders:** Color-coded table of every offline folder's current Smart Tier (`Tier 0..3`), last modified/synced timestamps, per-folder `Sync`, and GUI `Add / Remove` folder management.
+- **Speed & Thermal Guard:** Separate radio selectors for Performance (`Quiet` / `Normal` / `Full Speed`) and Thermal Guard (`Conservative` / `Balanced` / `Relaxed` / `Off`), saved directly to `cloudstream.toml`.
+- **Settings & Logs:** One-click `Start with Windows`, runtime checks, and an in-RAM live activity log viewer.
+- Closing the window (`X`) minimizes quietly to the **System Tray** (0% GPU/CPU); right-clicking the tray keeps instant access to `Open Dashboard`, `Sync Immediately`, `Pause Sync`, `Sync Mode`, `Performance`, `Thermal Guard`, and `Exit`.
 
 ---
 
