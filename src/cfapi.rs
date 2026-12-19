@@ -1,7 +1,8 @@
 use crate::config::CfApiConfig;
-use crate::rclone_backend::RcloneBackend;
+use crate::rclone_backend::{RcloneBackend, RcloneListItem};
 use anyhow::{anyhow, Context, Result};
 use chrono::DateTime;
+use serde::Deserialize;
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
@@ -12,19 +13,20 @@ use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder, CfDisconnectSyncRoot,
     CfExecute, CfHydratePlaceholder, CfRegisterSyncRoot, CfSetPinState, CfUnregisterSyncRoot,
     CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
-    CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE,
-    CF_CONNECTION_KEY, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
-    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE,
-    CF_FS_METADATA, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE,
-    CF_HYDRATION_POLICY_PARTIAL, CF_HYDRATION_POLICY_PRIMARY, CF_HYDRATE_FLAG_NONE,
-    CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_TRANSFER_DATA_FLAGS,
-    CF_OPERATION_TYPE_TRANSFER_DATA, CF_PIN_STATE_PINNED,
-    CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
-    CF_PLACEHOLDER_CREATE_INFO, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
-    CF_POPULATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY_PRIMARY,
-    CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES,
-    CF_SYNC_REGISTRATION,
+    CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
+    CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE, CF_CONNECTION_KEY,
+    CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+    CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HYDRATION_POLICY,
+    CF_HYDRATION_POLICY_MODIFIER_NONE, CF_HYDRATION_POLICY_PARTIAL, CF_HYDRATION_POLICY_PRIMARY,
+    CF_HYDRATE_FLAG_NONE, CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE, CF_OPERATION_INFO,
+    CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_6,
+    CF_OPERATION_PARAMETERS_0_7, CF_OPERATION_TRANSFER_DATA_FLAGS,
+    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+    CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE_PINNED,
+    CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+    CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
+    CF_POPULATION_POLICY_PRIMARY, CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE,
+    CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
@@ -32,11 +34,17 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 
+const PATH_IDENTITY_PREFIX: &str = "p:";
+
+#[derive(Debug, Deserialize)]
+struct ListResp {
+    list: Vec<RcloneListItem>,
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Converts an RFC3339 timestamp string from rclone into Windows FILETIME (100ns ticks since 1601-01-01).
 fn rfc3339_to_filetime(s: &str) -> i64 {
     const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
@@ -45,6 +53,16 @@ fn rfc3339_to_filetime(s: &str) -> i64 {
     } else {
         0
     }
+}
+
+/// Decodes a placeholder's FileIdentity blob into its remote subpath (empty string for root).
+fn decode_identity(raw: &[u8], root_subpath: &str) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if let Some(rest) = s.strip_prefix(PATH_IDENTITY_PREFIX) {
+            return rest.trim_start_matches('/').to_string();
+        }
+    }
+    root_subpath.trim_start_matches('/').to_string()
 }
 
 /// Registers the local NTFS folder as a native Windows Cloud Files API (CldFlt) Sync Root.
@@ -56,7 +74,8 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
     let root_w = to_wide_null(&cfg.sync_root_path);
     let provider_w = to_wide_null(&cfg.provider_name);
     let version_w = to_wide_null(env!("CARGO_PKG_VERSION"));
-    let identity_bytes = cfg.provider_name.as_bytes();
+    let root_identity = format!("root:{}", cfg.provider_name);
+    let identity_bytes = root_identity.as_bytes();
 
     let reg = CF_SYNC_REGISTRATION {
         StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
@@ -64,8 +83,8 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
         ProviderVersion: PCWSTR(version_w.as_ptr()),
         SyncRootIdentity: identity_bytes.as_ptr() as *const c_void,
         SyncRootIdentityLength: identity_bytes.len() as u32,
-        FileIdentity: std::ptr::null(),
-        FileIdentityLength: 0,
+        FileIdentity: identity_bytes.as_ptr() as *const c_void,
+        FileIdentityLength: identity_bytes.len() as u32,
         ProviderId: windows::core::GUID::from_u128(0xC10D_57EA_4B12_4E9A_9B01_A1B2C3D4E5F6),
     };
 
@@ -119,8 +138,7 @@ pub fn unregister_sync_root(cfg: &CfApiConfig) -> Result<()> {
     Ok(())
 }
 
-/// Populates a directory inside the CFAPI Sync Root with lightweight cloud placeholders
-/// fetched from `rclone rcd` `operations/list` (zero local file data downloaded!).
+/// Optional explicit top-level placeholder pre-population (CLI `register-root`).
 pub async fn populate_directory(
     cfg: &CfApiConfig,
     backend: &RcloneBackend,
@@ -143,9 +161,8 @@ pub async fn populate_directory(
 
     for item in items {
         let name_w = to_wide_null(&item.name);
-        // Store the exact remote relative path in the placeholder's FileIdentity blob
-        // so FETCH_DATA callbacks know immediately what to stream from rclone!
-        let identity_bytes = item.path.as_bytes();
+        let id_str = format!("{}{}", PATH_IDENTITY_PREFIX, item.path);
+        let identity_bytes = id_str.as_bytes();
         let ft = rfc3339_to_filetime(&item.mod_time);
         let attrs = if item.is_dir {
             FILE_ATTRIBUTE_DIRECTORY.0
@@ -231,11 +248,7 @@ pub fn set_pin_state(file_path: &Path, pin: bool) -> Result<()> {
     };
 
     res.map_err(|e| anyhow!("CfSetPinState failed for {}: {}", file_path.display(), e))?;
-    info!(
-        "Set CFAPI pin={} on {}",
-        pin,
-        file_path.display()
-    );
+    info!("Set CFAPI pin={} on {}", pin, file_path.display());
     Ok(())
 }
 
@@ -243,6 +256,7 @@ pub fn set_pin_state(file_path: &Path, pin: bool) -> Result<()> {
 struct CallbackContext {
     rcd_base_url: String,
     remote_name: String,
+    root_subpath: String,
     chunk_size: usize,
     rt_handle: tokio::runtime::Handle,
     http: reqwest::Client,
@@ -266,6 +280,7 @@ impl CfApiConnection {
         let ctx = Box::new(CallbackContext {
             rcd_base_url,
             remote_name,
+            root_subpath: cfg.root_subpath.clone(),
             chunk_size: cfg.chunk_size_bytes.max(64 * 1024),
             rt_handle,
             http: reqwest::Client::new(),
@@ -273,6 +288,10 @@ impl CfApiConnection {
         let ctx_ptr: *const c_void = (&*ctx as *const CallbackContext) as *const c_void;
 
         let callbacks = [
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+                Callback: Some(on_fetch_placeholders),
+            },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_FETCH_DATA,
                 Callback: Some(on_fetch_data),
@@ -298,7 +317,10 @@ impl CfApiConnection {
         }
         .map_err(|e| anyhow!("CfConnectSyncRoot failed: {}", e))?;
 
-        info!("Connected CFAPI Sync Root callbacks on {}", cfg.sync_root_path);
+        info!(
+            "Connected CFAPI Sync Root callbacks (FETCH_PLACEHOLDERS + FETCH_DATA) on {}",
+            cfg.sync_root_path
+        );
         Ok(Self { key, _ctx: ctx })
     }
 }
@@ -312,8 +334,173 @@ impl Drop for CfApiConnection {
     }
 }
 
-/// Kernel callback invoked by `CldFlt.sys` whenever Windows Explorer or any app reads a cloud placeholder.
-/// Streams the requested byte range directly from `rclone rcd --rc-serve` in chunks via `CfExecute`.
+/// Kernel callback invoked by `CldFlt.sys` whenever Explorer or any app opens a folder inside the Sync Root.
+/// Dynamically fetches that directory's entries from `rclone rcd` (`/operations/list`) and returns them via
+/// `CfExecute(CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS)` — enabling instant lazy browsing of every nested subfolder!
+unsafe extern "system" fn on_fetch_placeholders(
+    callback_info: *const CF_CALLBACK_INFO,
+    _callback_params: *const CF_CALLBACK_PARAMETERS,
+) {
+    if callback_info.is_null() {
+        return;
+    }
+
+    let info_ref = &*callback_info;
+    let ctx = &*(info_ref.CallbackContext as *const CallbackContext);
+
+    let remote_subpath = if !info_ref.FileIdentity.is_null() && info_ref.FileIdentityLength > 0 {
+        let slice = std::slice::from_raw_parts(
+            info_ref.FileIdentity as *const u8,
+            info_ref.FileIdentityLength as usize,
+        );
+        decode_identity(slice, &ctx.root_subpath)
+    } else {
+        ctx.root_subpath.trim_start_matches('/').to_string()
+    };
+
+    info!("CFAPI FETCH_PLACEHOLDERS dir='{}'", remote_subpath);
+
+    let url = format!("{}/operations/list", ctx.rcd_base_url);
+    let fs_spec = format!("{}:", ctx.remote_name);
+    let sub = remote_subpath.clone();
+    let http = ctx.http.clone();
+
+    let list_res: Result<Vec<RcloneListItem>> = ctx.rt_handle.block_on(async move {
+        let resp = http
+            .post(&url)
+            .json(&serde_json::json!({
+                "fs": fs_spec,
+                "remote": sub,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let parsed: ListResp = resp.json().await?;
+        Ok(parsed.list)
+    });
+
+    let op_info = CF_OPERATION_INFO {
+        StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
+        Type: CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
+        ConnectionKey: info_ref.ConnectionKey,
+        TransferKey: info_ref.TransferKey,
+        CorrelationVector: std::ptr::null(),
+        SyncStatus: std::ptr::null(),
+        RequestKey: info_ref.RequestKey,
+    };
+
+    match list_res {
+        Ok(items) => {
+            // Keep wide strings and identity buffers alive until CfExecute finishes!
+            let mut wide_names: Vec<Vec<u16>> = Vec::with_capacity(items.len());
+            let mut identities: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+            let mut filtered: Vec<RcloneListItem> = Vec::with_capacity(items.len());
+
+            for item in items {
+                // Skip invalid Windows filename characters (e.g. '?' or ':') so one bad cloud name never fails the whole folder
+                if item.name.is_empty()
+                    || item
+                        .name
+                        .chars()
+                        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+                {
+                    warn!(
+                        "Skipping cloud item with Windows-invalid filename: '{}'",
+                        item.name
+                    );
+                    continue;
+                }
+                wide_names.push(to_wide_null(&item.name));
+                identities.push(format!("{}{}", PATH_IDENTITY_PREFIX, item.path).into_bytes());
+                filtered.push(item);
+            }
+
+            let mut placeholders: Vec<CF_PLACEHOLDER_CREATE_INFO> =
+                Vec::with_capacity(filtered.len());
+            for (i, item) in filtered.iter().enumerate() {
+                let ft = rfc3339_to_filetime(&item.mod_time);
+                let attrs = if item.is_dir {
+                    FILE_ATTRIBUTE_DIRECTORY.0
+                } else {
+                    FILE_ATTRIBUTE_NORMAL.0
+                };
+                placeholders.push(CF_PLACEHOLDER_CREATE_INFO {
+                    RelativeFileName: PCWSTR(wide_names[i].as_ptr()),
+                    FsMetadata: CF_FS_METADATA {
+                        BasicInfo: FILE_BASIC_INFO {
+                            CreationTime: ft,
+                            LastAccessTime: ft,
+                            LastWriteTime: ft,
+                            ChangeTime: ft,
+                            FileAttributes: attrs,
+                        },
+                        FileSize: if item.is_dir { 0 } else { item.size.max(0) },
+                    },
+                    FileIdentity: identities[i].as_ptr() as *const c_void,
+                    FileIdentityLength: identities[i].len() as u32,
+                    Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+                    Result: windows::core::HRESULT(0),
+                    CreateUsn: 0,
+                });
+            }
+
+            let total = placeholders.len();
+            let ptr = if placeholders.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                placeholders.as_mut_ptr()
+            };
+
+            let mut op_params = CF_OPERATION_PARAMETERS {
+                ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+                Anonymous: CF_OPERATION_PARAMETERS_0 {
+                    TransferPlaceholders: CF_OPERATION_PARAMETERS_0_7 {
+                        Flags: CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                        CompletionStatus: NTSTATUS(0), // STATUS_SUCCESS
+                        PlaceholderTotalCount: total as i64,
+                        PlaceholderArray: ptr,
+                        PlaceholderCount: total as u32,
+                        EntriesProcessed: 0,
+                    },
+                },
+            };
+
+            if let Err(e) = CfExecute(&op_info, &mut op_params) {
+                error!(
+                    "CfExecute TRANSFER_PLACEHOLDERS failed for '{}': {}",
+                    remote_subpath, e
+                );
+            } else {
+                info!(
+                    "CFAPI transferred {} placeholder(s) for '{}'",
+                    total, remote_subpath
+                );
+            }
+        }
+        Err(e) => {
+            error!(
+                "CFAPI FETCH_PLACEHOLDERS list failed for '{}': {}",
+                remote_subpath, e
+            );
+            let mut op_params = CF_OPERATION_PARAMETERS {
+                ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+                Anonymous: CF_OPERATION_PARAMETERS_0 {
+                    TransferPlaceholders: CF_OPERATION_PARAMETERS_0_7 {
+                        Flags: CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                        CompletionStatus: NTSTATUS(0xC0000185u32 as i32), // STATUS_IO_DEVICE_ERROR
+                        PlaceholderTotalCount: 0,
+                        PlaceholderArray: std::ptr::null_mut(),
+                        PlaceholderCount: 0,
+                        EntriesProcessed: 0,
+                    },
+                },
+            };
+            let _ = CfExecute(&op_info, &mut op_params);
+        }
+    }
+}
+
+/// Kernel callback invoked by `CldFlt.sys` whenever Explorer or any app reads a cloud file placeholder.
 unsafe extern "system" fn on_fetch_data(
     callback_info: *const CF_CALLBACK_INFO,
     callback_params: *const CF_CALLBACK_PARAMETERS,
@@ -326,7 +513,6 @@ unsafe extern "system" fn on_fetch_data(
     let params_ref = &*callback_params;
     let ctx = &*(info_ref.CallbackContext as *const CallbackContext);
 
-    // Extract remote relative path from the placeholder's FileIdentity blob
     let identity_slice = if !info_ref.FileIdentity.is_null() && info_ref.FileIdentityLength > 0 {
         std::slice::from_raw_parts(
             info_ref.FileIdentity as *const u8,
@@ -337,13 +523,17 @@ unsafe extern "system" fn on_fetch_data(
         return;
     };
 
-    let remote_rel_path = match std::str::from_utf8(identity_slice) {
-        Ok(s) => s.to_string(),
+    let raw_str = match std::str::from_utf8(identity_slice) {
+        Ok(s) => s,
         Err(e) => {
             error!("CFAPI FileIdentity UTF-8 decode error: {}", e);
             return;
         }
     };
+    let remote_rel_path = raw_str
+        .strip_prefix(PATH_IDENTITY_PREFIX)
+        .unwrap_or(raw_str)
+        .to_string();
 
     let fetch = params_ref.Anonymous.FetchData;
     let req_offset = fetch.RequiredFileOffset as u64;
@@ -356,7 +546,6 @@ unsafe extern "system" fn on_fetch_data(
         remote_rel_path, req_offset, req_length
     );
 
-    // Stream in chunks from rclone rcd HTTP endpoint directly into CfExecute
     let encoded_path = remote_rel_path
         .trim_start_matches('/')
         .split('/')
@@ -401,7 +590,7 @@ unsafe extern "system" fn on_fetch_data(
                     Anonymous: CF_OPERATION_PARAMETERS_0 {
                         TransferData: CF_OPERATION_PARAMETERS_0_6 {
                             Flags: CF_OPERATION_TRANSFER_DATA_FLAGS(0),
-                            CompletionStatus: NTSTATUS(0), // STATUS_SUCCESS
+                            CompletionStatus: NTSTATUS(0),
                             Buffer: data.as_ptr() as *const c_void,
                             Offset: current_offset as i64,
                             Length: actual_len,
@@ -433,7 +622,7 @@ unsafe extern "system" fn on_fetch_data(
                     Anonymous: CF_OPERATION_PARAMETERS_0 {
                         TransferData: CF_OPERATION_PARAMETERS_0_6 {
                             Flags: CF_OPERATION_TRANSFER_DATA_FLAGS(0),
-                            CompletionStatus: NTSTATUS(0xC0000185u32 as i32), // STATUS_IO_DEVICE_ERROR
+                            CompletionStatus: NTSTATUS(0xC0000185u32 as i32),
                             Buffer: std::ptr::null(),
                             Offset: current_offset as i64,
                             Length: 0,

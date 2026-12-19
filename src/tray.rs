@@ -12,15 +12,33 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetTimer, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW,
+    GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage,
+    HWND_BROADCAST, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const TIMER_TOOLTIP_ID: usize = 1;
+static WM_SHOW_EXISTING: OnceLock<u32> = OnceLock::new();
+
+pub fn show_existing_message_id() -> u32 {
+    *WM_SHOW_EXISTING.get_or_init(|| {
+        let name = to_wide("CloudStream_ShowDashboard_Msg");
+        unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+    })
+}
+
+/// Signals an already-running CloudStream tray instance to bring its GUI window to the front.
+pub fn notify_existing_instance_to_show() {
+    let msg = show_existing_message_id();
+    if msg != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 const CMD_OPEN_GUI: usize = 1001;
 
@@ -171,6 +189,7 @@ pub fn run_tray_thread(
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         let _ = SetTimer(hwnd, TIMER_TOOLTIP_ID, 5_000, None);
+        let _ = show_existing_message_id();
         info!("System tray icon initialized.");
 
         let mut msg = MSG::default();
@@ -189,6 +208,12 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg != 0 && Some(msg) == WM_SHOW_EXISTING.get().copied() {
+        if let Some(ctx) = TRAY_CTX.get() {
+            ctx.show_gui.store(true, Ordering::Relaxed);
+        }
+        return LRESULT(0);
+    }
     match msg {
         WM_TIMER if wparam.0 == TIMER_TOOLTIP_ID => {
             if let Some(ctx) = TRAY_CTX.get() {

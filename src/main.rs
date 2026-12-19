@@ -97,6 +97,29 @@ fn detach_console_if_gui() {
     }
 }
 
+/// Ensures only ONE CloudStream GUI/daemon instance runs per desktop user session.
+/// Returns `Some(HANDLE)` if we acquired the lock, or `None` if an existing instance is already active.
+fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
+    let name: Vec<u16> = "Local\\CloudStreamGuiSingleInstance\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let h = windows::Win32::System::Threading::CreateMutexW(
+            None,
+            false,
+            windows::core::PCWSTR(name.as_ptr()),
+        )
+        .ok()?;
+        if windows::Win32::Foundation::GetLastError()
+            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+        {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+            return None;
+        }
+        Some(h)
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -343,6 +366,17 @@ fn main() -> Result<()> {
             no_tray,
             minimized,
         } => {
+            // Single-instance guard: if already running in the tray, focus the existing GUI and exit cleanly!
+            let _instance_mutex = match acquire_single_instance_mutex() {
+                Some(h) => h,
+                None => {
+                    if !minimized {
+                        tray::notify_existing_instance_to_show();
+                    }
+                    return Ok(());
+                }
+            };
+
             let cfg = AppConfig::load_or_create(&cfg_path)?;
             let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
             let state = Arc::new(Mutex::new(RuntimeState::from_config(&cfg)));
@@ -408,16 +442,10 @@ fn main() -> Result<()> {
                         Ok(conn) => {
                             if let Ok(mut st) = bg_state.lock() {
                                 st.cfapi_connected = true;
-                                st.push_log(format!("CFAPI Sync Root connected at {}", cfg.cfapi.sync_root_path));
-                            }
-                            if let Err(e) = cfapi::populate_directory(
-                                &cfg.cfapi,
-                                &backend,
-                                &cfg.cfapi.root_subpath,
-                            )
-                            .await
-                            {
-                                warn!("Initial CFAPI placeholder warning: {}", e);
+                                st.push_log(format!(
+                                    "CFAPI Sync Root connected at {} (on-demand browsing ready)",
+                                    cfg.cfapi.sync_root_path
+                                ));
                             }
                             if cfg.cfapi.upload_watcher_enabled {
                                 let (up_tx, up_rx) = mpsc::unbounded_channel();

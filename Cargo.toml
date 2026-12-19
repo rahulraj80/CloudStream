@@ -1,6 +1,6 @@
 [package]
 name = "cloudstream"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Lightweight Windows Cloud Files API (CFAPI) + WinFsp + rclone cloud streaming engine with native GUI, Smart Sync, and universal SSD thermal guard"
 authors = ["Rahul Raj"]
@@ -39,6 +39,7 @@ features = [
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
