@@ -91,6 +91,12 @@ impl RcloneBackend {
         let addr = format!("127.0.0.1:{}", self.cfg.rcd_port);
         info!("Starting unmodified rclone rcd on {}...", addr);
 
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+        let log_dir = PathBuf::from(&local_app).join("CloudStream").join("logs");
+        let _ = fs::create_dir_all(&log_dir);
+        let rcd_log = log_dir.join("rcd.log");
+        let rcd_log_str = rcd_log.to_string_lossy().into_owned();
+
         let mut cmd = Command::new(&self.cfg.binary_path);
         cmd.args([
             "rcd",
@@ -100,8 +106,8 @@ impl RcloneBackend {
             "--rc-serve",
             "--config",
             &self.cfg.config_path,
-            "--dir-cache-time",
-            "5m",
+            "--log-file",
+            &rcd_log_str,
             "--log-level",
             "NOTICE",
         ])
@@ -112,20 +118,32 @@ impl RcloneBackend {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}", self.cfg.binary_path))?;
-        self.rcd_child = Some(child);
 
         for _ in 0..30 {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(anyhow!(
+                    "rclone rcd exited early with {} (see {})",
+                    status,
+                    rcd_log.display()
+                ));
+            }
             if self.ping().await.is_ok() {
                 info!("rclone rcd is online at {}", self.base_url);
+                self.rcd_child = Some(child);
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        Err(anyhow!("Timed out waiting for rclone rcd to start on {}", addr))
+        self.rcd_child = Some(child);
+        Err(anyhow!(
+            "Timed out waiting for rclone rcd to start on {} (see {})",
+            addr,
+            rcd_log.display()
+        ))
     }
 
     pub async fn ping(&self) -> Result<()> {

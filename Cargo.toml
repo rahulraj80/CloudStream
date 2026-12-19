@@ -1,6 +1,6 @@
 [package]
 name = "cloudstream"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lightweight Windows Cloud Files API (CFAPI) + WinFsp + rclone cloud streaming engine with Smart Sync and universal NVMe/SATA SSD thermal guard"
 authors = ["Rahul Raj"]
