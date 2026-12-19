@@ -2,9 +2,16 @@
 
 **A lightweight, zero-bloat Rust cloud streaming & Smart Sync engine for Windows 10/11 — powered by unmodified `rclone`, Windows Cloud Files API (`CldFlt`), WinFsp, and a universal SSD Thermal Guard.**
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Built with Rust](https://img.shields.io/badge/rust-2021-orange.svg)](#building-from-source)
+[![User Guide](https://img.shields.io/badge/docs-User%20Guide-10b981.svg)](docs/USER_GUIDE.md)
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" alt="CloudStream Native Rust Desktop Dashboard" width="880" />
+</p>
+
+> 📖 **New to CloudStream?** Read the full visual **[User Guide](docs/USER_GUIDE.md)** for screenshots of every screen, setup instructions, System Tray controls, and what to expect.
 
 ---
 
@@ -14,14 +21,28 @@ Official desktop cloud sync clients (like Microsoft OneDrive) can consume **2+ G
 
 **CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native Windows integration layer in a single lightweight Rust binary:
 
-- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 5-tab dashboard (Overview, Temp & Throughput Graph, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs) that minimizes quietly to the system tray at **0% CPU/GPU**
+- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern dark-mode 6-tab desktop app (*Overview, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings & Logs, About & Links*) that minimizes quietly to the system tray at **0% CPU/GPU**
 - **Optional Live Temp & Throughput History Graph (OFF by default)** — plots SSD Controller/NAND temperatures alongside live Read/Write MB/s using a ~34 KB in-RAM ring buffer and **0 extra disk I/O**, with CSV export
-- **~50 MB total RAM** (vs 2+ GB) and **0% idle CPU / 0 idle disk IOPS**
-- **Native Windows Cloud Files API (`CldFlt`)** Explorer placeholders + on-demand chunked streaming + native `Pin` (*Always keep on this device*) / `Unpin` (*Free up space*)
+- **~50–70 MB total RAM** (vs 2+ GB) and **0% idle CPU / 0 idle disk IOPS**
+- **Native Windows Cloud Files API (`CldFlt`)** Explorer placeholders + lazy recursive folder population + on-demand chunked streaming + native `Pin` (*Always keep on this device*) / `Unpin` (*Free up space*)
 - **Integrated WinFsp Virtual Drive (`O:\`)** in `--network-mode` with strict cache caps (prevents Windows Search Indexer & Defender from crawling cold archives)
 - **Smart Sync (Adaptive Tiers)** — passively watches your offline folders via kernel `ReadDirectoryChangesW` (0% idle CPU, 0 disk scanning), instantly promoting actively edited folders to **Tier 0 (5 min)** while cooling untouched folders down to **Tier 3 (12 hr)**
 - **Decoupled Performance & Universal SSD Thermal Guard** — lets your SSD run at full speed while cool, and automatically soft-throttles or pauses background sync *only* if your SSD approaches unsafe temperatures
-- **Native Win32 System Tray** — OneDrive-style timed pause (`2h / 8h / 24h / Indefinite`), `Sync Immediately`, live SSD temperature readout, mode toggles, and self-contained Windows login startup
+- **Native Win32 System Tray** — OneDrive-style timed pause (`2h / 8h / 24h / Indefinite`), `Sync Immediately`, live SSD temperature readout, mode toggles, About/website shortcuts, and self-contained Windows login startup
+
+---
+
+## Screenshots
+
+| Live SSD Temp & Throughput Graph *(Opt-in)* | Smart Sync & Adaptive Offline Tiers |
+| :---: | :---: |
+| ![Temp & Throughput](docs/screenshots/telemetry_graph.png) | ![Smart Sync](docs/screenshots/smart_sync.png) |
+
+| Decoupled Speed & Thermal Guard | About, Web Links & Diagnostics |
+| :---: | :---: |
+| ![Speed & Thermal Guard](docs/screenshots/perf_thermal.png) | ![About & Links](docs/screenshots/about.png) |
+
+See the **[User Guide](docs/USER_GUIDE.md)** for a complete walkthrough of every view and control.
 
 ---
 
@@ -30,10 +51,10 @@ Official desktop cloud sync clients (like Microsoft OneDrive) can consume **2+ G
 ```mermaid
 flowchart TD
     User["Windows File Explorer & Apps"]
-    Tray["Win32 System Tray UI\n(Pause / Sync Now / Smart Mode / Thermal)"]
+    GUI["Native Rust GUI + Win32 System Tray\n(Dashboard / Charts / Smart Sync / Thermal / About)"]
 
     subgraph CS["CloudStream (Single Rust Binary)"]
-        CFAPI["Windows Cloud Files API (CldFlt)\nOn-Demand Placeholders + Pin/Unpin\n+ 5s Debounced Single-File Upload"]
+        CFAPI["Windows Cloud Files API (CldFlt)\nLazy Placeholders + On-Demand Streaming\n+ Pin/Unpin + 5s Debounced Upload"]
         WinFsp["WinFsp Virtual Drive Supervisor\n(O:\\ --network-mode, Capped VFS Cache)"]
         Smart["Smart Sync Engine\nPassive ReadDirectoryChangesW\nTier 0 (5m) → Tier 3 (12h)"]
         Therm["Universal SSD Thermal Guard\nNVMe SMART (All 8 Sensors) →\nWindows Storage Temp → Shared JSON"]
@@ -46,7 +67,7 @@ flowchart TD
     User <--> CFAPI
     User <--> WinFsp
     User <--> Smart
-    Tray <--> Sched
+    GUI <--> Sched
     CFAPI <--> Rclone
     WinFsp <--> Rclone
     Smart --> Sched
@@ -60,8 +81,8 @@ flowchart TD
 ## Key Features
 
 ### 1. Dual On-Demand Streaming Engines
-- **Windows Cloud Files API (`CldFlt` / `cldapi.dll`):** Registers a native NTFS Sync Root (e.g., `C:\Users\<you>\CloudStream`) with lightweight placeholders. Opening any file streams only the requested byte ranges via `rclone rcd --rc-serve` straight into `CfExecute`. Saving a file triggers a passive 5-second debounced single-file upload — zero background folder crawls.
-- **WinFsp Virtual Drive (`O:\`):** Mounts your entire remote as a network-mode drive letter with a strict local cache ceiling (`1G` max, `1h` auto-eviction). Ideal for huge cold archives (e.g., 200+ GB backups or Takeout folders) without creating NTFS placeholders.
+- **Windows Cloud Files API (`CldFlt` / `cldapi.dll`):** Registers a native NTFS Sync Root (e.g., `C:\Users\<you>\CloudStream`) with lazy on-demand folder population (`FETCH_PLACEHOLDERS`) and chunked byte-range streaming (`FETCH_DATA`) straight from `rclone rcd --rc-serve`. Saving a file triggers a passive 5-second debounced single-file upload — zero background folder crawls.
+- **WinFsp Virtual Drive (`O:\`):** Mounts your entire remote as a network-mode drive letter with a strict local cache ceiling (`1G` max, `1h` auto-eviction). Ideal for huge cold archives (e.g., 200+ GB backups) without creating NTFS placeholders.
 
 ### 2. Smart Sync vs Scheduled Sync (Zero Disk Grind)
 Instead of polling or crawling your disk, CloudStream attaches a single passive Win32 `ReadDirectoryChangesW` watcher to your offline folders. While idle, the watcher sleeps inside the OS kernel at **0% CPU and 0 disk IOPS**. Activity timestamps live in RAM and flush lazily at most once every 5 minutes (only if dirty).
@@ -73,7 +94,7 @@ Instead of polling or crawling your disk, CloudStream attaches a single passive 
 | **Tier 2 (Cool)** | **2 hours** | Modified within the last **14 days** |
 | **Tier 3 (Cold)** | **12 hours** | Untouched for **>14 days** |
 
-Prefer fixed intervals? Switch to **Scheduled Sync** right from the system tray menu or `cloudstream.toml`.
+Prefer fixed intervals? Switch to **Scheduled Sync** right from the GUI, System Tray menu, or `cloudstream.toml`.
 
 ### 3. Decoupled Performance & Universal SSD Thermal Guard
 CloudStream separates **how fast you want to sync** from **thermal protection**:
@@ -89,15 +110,6 @@ Different SSD brands expose temperatures differently (for example, Samsung NVMe 
 1. **Standard NVMe SMART Log Page `0x02`** (`IOCTL_STORAGE_QUERY_PROPERTY`) — reads Composite Temp **plus all 8 standard NVMe sensors** (`Sensors 1..8`), takes the **peak** temperature across all implemented sensors, and reads factory `WCTEMP` / `CCTEMP` limits from NVMe Identify Controller (`CNS=1`) so Thermal Guard never exceeds `WCTEMP - 4°C`.
 2. **Protocol-Agnostic Windows `StorageDeviceTemperatureProperty` (`PropertyId 54`)** — works across **SATA, SAS, NVMe, and USB-UASP** SSDs via Windows' built-in storage driver.
 3. **Shared Telemetry Bridge (`cloudstream thermal-daemon`)** — because raw `\\.\PhysicalDrive0` IOCTLs require Administrator rights on Windows while desktop tray apps run non-elevated, an optional lightweight elevated `thermal-daemon` publishes live readings to `C:\ProgramData\CloudStream\thermal.json` for your normal user session. If unavailable on a VM or unsupported controller, Thermal Guard gracefully enters standby without blocking sync.
-
-### 4. First-Class Native GUI & System Tray
-Launching `cloudstream.exe` (or clicking **CloudStream** in the Start Menu / left-clicking the tray icon) opens the native dark-mode dashboard:
-- **Dashboard:** Live SSD Controller/NAND temps, wear/spare health bar, `Sync All Now`, OneDrive-style `Pause (2h / 8h / 24h / Indefinite)` + `Resume`, and quick-open buttons for `O:\`, CFAPI, and Offline folders.
-- **Temp & Throughput Graph *(Opt-in, OFF by default)*:** Toggle `Record Live History` to chart SSD temperatures (with Soft-Throttle & Thermal Pause guide lines) directly above Read/Write MB/s throughput bars. Powered by cumulative NVMe SMART / `IOCTL_DISK_PERFORMANCE` kernel counters (~34 KB RAM, 0 extra disk I/O), with one-click CSV export.
-- **Smart Sync & Folders:** Color-coded table of every offline folder's current Smart Tier (`Tier 0..3`), last modified/synced timestamps, per-folder `Sync`, and GUI `Add / Remove` folder management.
-- **Speed & Thermal Guard:** Separate radio selectors for Performance (`Quiet` / `Normal` / `Full Speed`) and Thermal Guard (`Conservative` / `Balanced` / `Relaxed` / `Off`), saved directly to `cloudstream.toml`.
-- **Settings & Logs:** One-click `Start with Windows`, runtime checks, and an in-RAM live activity log viewer.
-- Closing the window (`X`) minimizes quietly to the **System Tray** (0% GPU/CPU); right-clicking the tray keeps instant access to `Open Dashboard`, `Sync Immediately`, `Pause Sync`, `Sync Mode`, `Performance`, `Thermal Guard`, and `Exit`.
 
 ---
 
@@ -134,7 +146,7 @@ The single self-contained executable is output at `target\release\cloudstream.ex
 .\cloudstream.exe temp
 .\cloudstream.exe smart-status
 
-# 3. Run the full daemon + system tray
+# 3. Run the native desktop GUI + System Tray + streaming engines
 .\cloudstream.exe run
 
 # 4. Native CFAPI Pin / Unpin on any placeholder inside your Sync Root
@@ -148,7 +160,7 @@ The single self-contained executable is output at `target\release\cloudstream.ex
 .\cloudstream.exe startup enable
 ```
 
-*(Optional — for live NVMe/SATA temperatures in a non-admin desktop tray, run `cloudstream.exe thermal-daemon` as a SYSTEM / Administrator startup task.)*
+*(For full installation steps, optional elevated `thermal-daemon` setup, and troubleshooting, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).)*
 
 ---
 
@@ -187,6 +199,7 @@ policy = 'balanced'         # conservative | balanced | relaxed | off
 drive_index = 0
 max_composite_temp_c = 62
 poll_interval_secs = 15
+record_telemetry_history = false   # opt-in live chart recording (OFF by default)
 
 [smart_sync]
 mode = 'smart'              # smart | scheduled
@@ -213,12 +226,7 @@ folders = ['Documents/Active', 'Notes']
 
 ## License
 
-Dual-licensed under either of:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-
-at your option.
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
 
 ### Third-Party Runtime Tools
 CloudStream does **not** bundle or link `rclone` or `WinFsp`; it invokes your locally installed official `rclone` binary (MIT License) as an external process. `WinFsp` (GPLv3 with FLOSS License Exception) is used only at runtime by `rclone mount` when the optional virtual drive feature is enabled. All Rust crate dependencies are permissively licensed (`MIT` / `Apache-2.0`).
