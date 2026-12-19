@@ -1,0 +1,427 @@
+use anyhow::{Context, Result};
+use directories::BaseDirs;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// Adaptive frequency: promotes active folders to Tier 0 (5m) and cools idle folders down to Tier 3 (12h).
+    Smart,
+    /// Fixed schedule using the intervals defined in `[[bisync.tiers]]`.
+    Scheduled,
+}
+
+impl Default for SyncMode {
+    fn default() -> Self {
+        Self::Smart
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerformanceProfile {
+    /// Gentle background I/O (15 MB/s, 1 concurrent transfer)
+    Quiet,
+    /// Everyday balanced speed (40 MB/s, 2 concurrent transfers)
+    Normal,
+    /// Uncapped throughput when the SSD is cool (unlimited, 4 concurrent transfers)
+    FullSpeed,
+}
+
+impl Default for PerformanceProfile {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl PerformanceProfile {
+    pub fn bwlimit_and_transfers(self) -> (&'static str, u32) {
+        match self {
+            Self::Quiet => ("15M", 1),
+            Self::Normal => ("40M", 2),
+            Self::FullSpeed => ("0", 4),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quiet => "Quiet (15 MB/s)",
+            Self::Normal => "Normal (40 MB/s)",
+            Self::FullSpeed => "Full Speed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalPolicy {
+    /// Soft-throttle at 62°C, pause at 68°C (resume at 62°C)
+    Conservative,
+    /// Soft-throttle at 65°C, pause at 72°C (resume at 66°C)
+    Balanced,
+    /// Soft-throttle at 70°C, pause at 76°C (resume at 70°C)
+    Relaxed,
+    /// Disable thermal overrides
+    Off,
+}
+
+impl Default for ThermalPolicy {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+impl ThermalPolicy {
+    /// Returns `(soft_throttle_c, pause_c, resume_c)` for peak SSD sensor temperature.
+    pub fn thresholds(self) -> Option<(i32, i32, i32)> {
+        match self {
+            Self::Conservative => Some((62, 68, 62)),
+            Self::Balanced => Some((65, 72, 66)),
+            Self::Relaxed => Some((70, 76, 70)),
+            Self::Off => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Conservative => "Conservative (62/68°C)",
+            Self::Balanced => "Balanced (65/72°C)",
+            Self::Relaxed => "Relaxed (70/76°C)",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub rclone: RcloneConfig,
+    pub cfapi: CfApiConfig,
+    pub winfsp: WinFspConfig,
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+    pub thermal: ThermalConfig,
+    #[serde(default)]
+    pub smart_sync: SmartSyncConfig,
+    pub bisync: BisyncConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RcloneConfig {
+    /// Path to unmodified official rclone.exe
+    pub binary_path: String,
+    /// Path to rclone.conf
+    pub config_path: String,
+    /// Remote name inside rclone.conf (e.g., "onedrive")
+    pub remote_name: String,
+    /// Local port for rclone rcd JSON-RPC + HTTP streaming server
+    pub rcd_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CfApiConfig {
+    /// Enable Windows Cloud Files API (CldFlt) native Explorer sync root
+    pub enabled: bool,
+    /// Local NTFS directory registered as the Windows Cloud Sync Root
+    pub sync_root_path: String,
+    /// Display name shown in File Explorer navigation pane
+    pub display_name: String,
+    /// Unique provider ID
+    pub provider_name: String,
+    /// Chunk size (bytes) streamed per CFAPI FETCH_DATA transfer (default 1 MiB)
+    pub chunk_size_bytes: usize,
+    /// Optional subpaths inside remote to expose as CFAPI placeholders (empty = root)
+    pub root_subpath: String,
+    /// Automatically upload modified files saved inside the CFAPI Sync Root after debounce
+    #[serde(default = "default_true")]
+    pub upload_watcher_enabled: bool,
+    /// Debounce seconds before uploading a saved file inside CFAPI Sync Root
+    #[serde(default = "default_upload_debounce")]
+    pub upload_debounce_secs: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_upload_debounce() -> u64 {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WinFspConfig {
+    /// Enable WinFsp virtual drive letter mount via rclone
+    pub enabled: bool,
+    /// Drive letter to mount (e.g., "O:")
+    pub drive_letter: String,
+    /// Volume label displayed in This PC
+    pub volume_name: String,
+    /// Mount in Windows network-mode (prevents Search Indexer & Defender crawling)
+    pub network_mode: bool,
+    /// Maximum local VFS cache size (e.g., "1G")
+    pub vfs_cache_max_size: String,
+    /// Auto-evict cached files after this duration (e.g., "1h")
+    pub vfs_cache_max_age: String,
+    /// Chunk size for on-demand streaming (e.g., "16M")
+    pub vfs_read_chunk_size: String,
+    /// Max chunk size growth (e.g., "64M")
+    pub vfs_read_chunk_size_limit: String,
+    /// Local VFS cache directory
+    pub cache_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerformanceConfig {
+    /// Desired sync speed profile when the SSD is cool (overridden dynamically by Thermal Guard if hot)
+    #[serde(default)]
+    pub profile: PerformanceProfile,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            profile: PerformanceProfile::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalConfig {
+    /// Enable SSD thermal guard (overrides PerformanceProfile only when drive gets warm/hot)
+    pub enabled: bool,
+    /// Preset thermal policy (Conservative / Balanced / Relaxed / Off)
+    #[serde(default)]
+    pub policy: ThermalPolicy,
+    /// Physical drive number (0 = PhysicalDrive0)
+    pub drive_index: u32,
+    /// Max allowed composite/NAND temperature (°C) before pausing sync
+    pub max_composite_temp_c: i32,
+    /// Poll interval in seconds
+    pub poll_interval_secs: u64,
+    /// Optional shared JSON telemetry file written by `cloudstream thermal-daemon` for non-admin sessions
+    #[serde(default = "default_shared_thermal_path")]
+    pub shared_telemetry_path: String,
+}
+
+fn default_shared_thermal_path() -> String {
+    r"C:\ProgramData\CloudStream\thermal.json".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartSyncConfig {
+    /// Sync mode: "smart" (adaptive Tier 0..3) or "scheduled" (fixed [[bisync.tiers]])
+    #[serde(default)]
+    pub mode: SyncMode,
+    /// Tier 0 (Hot) sync interval in minutes (default: 5 min)
+    #[serde(default = "default_t0")]
+    pub tier0_minutes: u64,
+    /// Tier 1 (Warm) sync interval in minutes (default: 30 min)
+    #[serde(default = "default_t1")]
+    pub tier1_minutes: u64,
+    /// Tier 2 (Cool) sync interval in minutes (default: 120 min)
+    #[serde(default = "default_t2")]
+    pub tier2_minutes: u64,
+    /// Tier 3 (Cold) sync interval in minutes (default: 720 min / 12 hrs)
+    #[serde(default = "default_t3")]
+    pub tier3_minutes: u64,
+    /// Hours since last modification to stay in Tier 0 (Hot)
+    #[serde(default = "default_hot_hrs")]
+    pub hot_window_hours: i64,
+    /// Hours since last modification to stay in Tier 1 (Warm)
+    #[serde(default = "default_warm_hrs")]
+    pub warm_window_hours: i64,
+    /// Days since last modification to stay in Tier 2 (Cool); older cools to Tier 3
+    #[serde(default = "default_cool_days")]
+    pub cool_window_days: i64,
+}
+
+fn default_t0() -> u64 {
+    5
+}
+fn default_t1() -> u64 {
+    30
+}
+fn default_t2() -> u64 {
+    120
+}
+fn default_t3() -> u64 {
+    720
+}
+fn default_hot_hrs() -> i64 {
+    2
+}
+fn default_warm_hrs() -> i64 {
+    48
+}
+fn default_cool_days() -> i64 {
+    14
+}
+
+impl Default for SmartSyncConfig {
+    fn default() -> Self {
+        Self {
+            mode: SyncMode::Smart,
+            tier0_minutes: default_t0(),
+            tier1_minutes: default_t1(),
+            tier2_minutes: default_t2(),
+            tier3_minutes: default_t3(),
+            hot_window_hours: default_hot_hrs(),
+            warm_window_hours: default_warm_hrs(),
+            cool_window_days: default_cool_days(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BisyncConfig {
+    /// Enable offline bisync engine
+    pub enabled: bool,
+    /// Local directory for offline synced copies
+    pub offline_root: String,
+    /// Fallback bandwidth cap when PerformanceProfile is not overriding
+    #[serde(default = "default_bwlimit")]
+    pub bwlimit: String,
+    /// Fallback transfer count
+    #[serde(default = "default_transfers")]
+    pub transfers: u32,
+    /// Ignore patterns (lock files, OS junk)
+    pub ignore_patterns: Vec<String>,
+    /// Named sync tiers (used directly in Scheduled mode, and as the folder list in Smart Sync mode)
+    pub tiers: Vec<BisyncTier>,
+}
+
+fn default_bwlimit() -> String {
+    "40M".into()
+}
+fn default_transfers() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BisyncTier {
+    pub name: String,
+    pub interval_minutes: u64,
+    pub folders: Vec<String>,
+}
+
+impl AppConfig {
+    pub fn default_config_path() -> PathBuf {
+        if let Some(dirs) = BaseDirs::new() {
+            dirs.config_dir().join("CloudStream").join("cloudstream.toml")
+        } else {
+            PathBuf::from("cloudstream.toml")
+        }
+    }
+
+    /// Generates clean, generic default configuration for any Windows user.
+    pub fn default_for_current_user() -> Self {
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\User".into());
+        let local_app = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| format!(r"{}\AppData\Local", user_profile));
+        let roaming_app = std::env::var("APPDATA")
+            .unwrap_or_else(|_| format!(r"{}\AppData\Roaming", user_profile));
+
+        Self {
+            rclone: RcloneConfig {
+                binary_path: r"C:\Program Files\rclone\rclone.exe".to_string(),
+                config_path: format!(r"{}\rclone\rclone.conf", roaming_app),
+                remote_name: "onedrive".to_string(),
+                rcd_port: 55721,
+            },
+            cfapi: CfApiConfig {
+                enabled: true,
+                sync_root_path: format!(r"{}\CloudStream", user_profile),
+                display_name: "CloudStream".to_string(),
+                provider_name: "CloudStream.SyncProvider".to_string(),
+                chunk_size_bytes: 1024 * 1024, // 1 MiB
+                root_subpath: String::new(),
+                upload_watcher_enabled: true,
+                upload_debounce_secs: 5,
+            },
+            winfsp: WinFspConfig {
+                enabled: true,
+                drive_letter: "O:".to_string(),
+                volume_name: "CloudStream".to_string(),
+                network_mode: true,
+                vfs_cache_max_size: "1G".to_string(),
+                vfs_cache_max_age: "1h".to_string(),
+                vfs_read_chunk_size: "16M".to_string(),
+                vfs_read_chunk_size_limit: "64M".to_string(),
+                cache_dir: format!(r"{}\rclone\cache", local_app),
+            },
+            performance: PerformanceConfig::default(),
+            thermal: ThermalConfig {
+                enabled: true,
+                policy: ThermalPolicy::Balanced,
+                drive_index: 0,
+                max_composite_temp_c: 62,
+                poll_interval_secs: 15,
+                shared_telemetry_path: default_shared_thermal_path(),
+            },
+            smart_sync: SmartSyncConfig::default(),
+            bisync: BisyncConfig {
+                enabled: true,
+                offline_root: format!(r"{}\CloudStream_Offline", user_profile),
+                bwlimit: "40M".to_string(),
+                transfers: 2,
+                ignore_patterns: vec![
+                    "- ~$*".into(),
+                    "- *.tmp".into(),
+                    "- .DS_Store".into(),
+                    "- Thumbs.db".into(),
+                    "- desktop.ini".into(),
+                    "- .venv/.lock".into(),
+                    "- Personal Vault.lnk".into(),
+                ],
+                tiers: vec![
+                    BisyncTier {
+                        name: "tier1".into(),
+                        interval_minutes: 30,
+                        folders: vec!["Documents/Active".into(), "Notes".into()],
+                    },
+                    BisyncTier {
+                        name: "tier2".into(),
+                        interval_minutes: 120,
+                        folders: vec!["Documents/Archive".into()],
+                    },
+                ],
+            },
+        }
+    }
+
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        if path.exists() {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("Failed to read config at {}", path.display()))?;
+            let cfg: AppConfig = toml::from_str(&text)
+                .with_context(|| format!("Failed to parse TOML config at {}", path.display()))?;
+            Ok(cfg)
+        } else {
+            let cfg = Self::default_for_current_user();
+            cfg.save(path)?;
+            Ok(cfg)
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let toml_str = toml::to_string_pretty(self)?;
+        fs::write(path, toml_str)?;
+        Ok(())
+    }
+
+    /// Returns a deduplicated list of all configured offline folders across all tiers.
+    pub fn all_offline_folders(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tier in &self.bisync.tiers {
+            for f in &tier.folders {
+                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(f)) {
+                    out.push(f.clone());
+                }
+            }
+        }
+        out
+    }
+}

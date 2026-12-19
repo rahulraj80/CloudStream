@@ -1,0 +1,116 @@
+use anyhow::{anyhow, Result};
+use std::path::PathBuf;
+use windows::core::PCWSTR;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const VALUE_NAME: &str = "CloudStream";
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Registers `cloudstream.exe run` in HKCU\...\Run so CloudStream replaces legacy VBS scripts.
+pub fn enable_startup() -> Result<String> {
+    let exe: PathBuf = std::env::current_exe()?;
+    let cmd = format!("\"{}\" run", exe.display());
+
+    let subkey_w = to_wide(RUN_KEY);
+    let name_w = to_wide(VALUE_NAME);
+    let data_w = to_wide(&cmd);
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| anyhow!("RegOpenKeyExW failed: {}", e))?;
+
+        let bytes = std::slice::from_raw_parts(
+            data_w.as_ptr() as *const u8,
+            data_w.len() * std::mem::size_of::<u16>(),
+        );
+        let res = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_SZ, Some(bytes)).ok();
+        let _ = RegCloseKey(hkey);
+        res.map_err(|e| anyhow!("RegSetValueExW failed: {}", e))?;
+    }
+
+    Ok(cmd)
+}
+
+/// Removes CloudStream from HKCU\...\Run.
+pub fn disable_startup() -> Result<()> {
+    let subkey_w = to_wide(RUN_KEY);
+    let name_w = to_wide(VALUE_NAME);
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| anyhow!("RegOpenKeyExW failed: {}", e))?;
+
+        let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+        let _ = RegCloseKey(hkey);
+    }
+    Ok(())
+}
+
+/// Returns the currently registered startup command if enabled.
+pub fn get_startup_command() -> Option<String> {
+    let subkey_w = to_wide(RUN_KEY);
+    let name_w = to_wide(VALUE_NAME);
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let mut buf = vec![0u8; 1024];
+        let mut buf_len = buf.len() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut buf_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+
+        if !ok || buf_len < 2 {
+            return None;
+        }
+        let u16_slice =
+            std::slice::from_raw_parts(buf.as_ptr() as *const u16, (buf_len as usize) / 2);
+        let trimmed = u16_slice
+            .iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect::<Vec<_>>();
+        Some(String::from_utf16_lossy(&trimmed))
+    }
+}
