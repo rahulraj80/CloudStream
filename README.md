@@ -305,3 +305,24 @@ Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
 
 ### Third-Party Runtime Tools
 CloudStream does **not** bundle or link `rclone` or `WinFsp`; it invokes your locally installed official `rclone` binary (MIT License) as an external process. `WinFsp` (GPLv3 with FLOSS License Exception) is used only at runtime by `rclone mount` when the optional Windows virtual drive feature is enabled. All Rust crate dependencies are permissively licensed (`MIT` / `Apache-2.0`).
+
+---
+
+## ☕ Support CloudStream
+
+CloudStream is 100% free, open-source, and privacy-respecting — built and maintained independently with zero telemetry, zero bloat, and zero subscriptions.
+
+If CloudStream saved your laptop's SSD, freed gigabytes of RAM, or replaced a sluggish cloud sync client for you, please consider supporting its continued development! Your sponsorship directly funds:
+* 💻 **Cross-Platform Maintenance**: Ongoing testing and native builds across Windows (CFAPI/WinFsp), Linux (FUSE3/hwmon), and macOS.
+* 🌡️ **SSD Thermal & Hardware Compatibility**: Expanding NVMe/SATA thermal telemetry, safe disk-throttling profiles, and Smart Sync reliability across more hardware.
+* 🚀 **Independent Open-Source Development**: Keeping CloudStream completely free, ad-free, and actively maintained.
+
+Every little bit helps keep the project active and maintained.
+
+<p align="center">
+  <a href="https://razorpay.me/@rahulraj593" target="_blank" rel="noopener noreferrer">
+    <img src="assets/support.svg" alt="Support CloudStream — pay via UPI QR (GPay / PhonePe / Paytm) or Razorpay for international cards / PayPal" width="760" />
+  </a>
+</p>
+
+*International supporters: click the card above to pay by card or PayPal via Razorpay. In India: scan the UPI QR in the card, or pay to **`rahul.raj@okicici`**.*
