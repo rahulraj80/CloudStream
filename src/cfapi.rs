@@ -71,17 +71,47 @@ fn decode_identity(raw: &[u8], root_subpath: &str) -> String {
     root_subpath.trim_start_matches('/').to_string()
 }
 
-/// Registers the local NTFS folder as a native Windows Cloud Files API (CldFlt) Sync Root.
-pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
-    let root = Path::new(&cfg.sync_root_path);
+/// Registers a local NTFS folder as a native Windows Cloud Files API (CldFlt) Sync Root.
+/// Passing `identity_suffix = None` preserves the legacy primary root identity seamlessly.
+pub fn register_sync_root_for_remote(
+    cfg: &CfApiConfig,
+    sync_root_path: &str,
+    display_name: &str,
+    identity_suffix: Option<&str>,
+) -> Result<()> {
+    let root = Path::new(sync_root_path);
     fs::create_dir_all(root)
         .with_context(|| format!("Failed to create CFAPI sync root directory {}", root.display()))?;
 
-    let root_w = to_wide_null(&cfg.sync_root_path);
-    let provider_w = to_wide_null(&cfg.provider_name);
+    let root_w = to_wide_null(sync_root_path);
+    let provider_label = match identity_suffix {
+        Some(suf) => format!("{} ({})", cfg.provider_name, suf),
+        None => cfg.provider_name.clone(),
+    };
+    let provider_w = to_wide_null(&provider_label);
     let version_w = to_wide_null(env!("CARGO_PKG_VERSION"));
-    let root_identity = format!("root:{}", cfg.provider_name);
+    let root_identity = match identity_suffix {
+        Some(suf) => format!("root:{}:{}", cfg.provider_name, suf),
+        None => format!("root:{}", cfg.provider_name),
+    };
     let identity_bytes = root_identity.as_bytes();
+
+    // Unique deterministic ProviderId GUID per secondary root so Windows CldFlt accepts multiple roots cleanly
+    let provider_guid = match identity_suffix {
+        None => windows::core::GUID::from_u128(0xC10D_57EA_4B12_4E9A_9B01_A1B2C3D4E5F6),
+        Some(suf) => {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"CloudStream.CFAPI.ProviderId:");
+            h.update(suf.as_bytes());
+            let d = h.finalize();
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&d[..16]);
+            b[6] = (b[6] & 0x0f) | 0x50;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            windows::core::GUID::from_u128(u128::from_be_bytes(b))
+        }
+    };
 
     let reg = CF_SYNC_REGISTRATION {
         StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
@@ -91,7 +121,7 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
         SyncRootIdentityLength: identity_bytes.len() as u32,
         FileIdentity: identity_bytes.as_ptr() as *const c_void,
         FileIdentityLength: identity_bytes.len() as u32,
-        ProviderId: windows::core::GUID::from_u128(0xC10D_57EA_4B12_4E9A_9B01_A1B2C3D4E5F6),
+        ProviderId: provider_guid,
     };
 
     let policies = CF_SYNC_POLICIES {
@@ -126,13 +156,18 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
             )
         })
     };
-    reg_res.map_err(|e| anyhow!("CfRegisterSyncRoot failed for {}: {}", cfg.sync_root_path, e))?;
+    reg_res.map_err(|e| anyhow!("CfRegisterSyncRoot failed for {}: {}", sync_root_path, e))?;
 
     info!(
         "Registered Windows Cloud Files Sync Root at {} ({})",
-        cfg.sync_root_path, cfg.display_name
+        sync_root_path, display_name
     );
     Ok(())
+}
+
+/// Registers the primary local NTFS folder as a native Windows Cloud Files API (CldFlt) Sync Root.
+pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
+    register_sync_root_for_remote(cfg, &cfg.sync_root_path, &cfg.display_name, None)
 }
 
 /// Unregisters the Windows Cloud Files Sync Root.
@@ -327,13 +362,16 @@ pub struct CfApiConnection {
 }
 
 impl CfApiConnection {
-    pub fn connect(
+    pub fn connect_for_remote(
         cfg: &CfApiConfig,
+        sync_root_path: &str,
+        display_name: &str,
+        identity_suffix: Option<&str>,
         rcd_base_url: String,
         remote_name: String,
         rt_handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        register_sync_root(cfg)?;
+        register_sync_root_for_remote(cfg, sync_root_path, display_name, identity_suffix)?;
 
         let ctx = Box::new(CallbackContext {
             rcd_base_url,
@@ -368,7 +406,7 @@ impl CfApiConnection {
             },
         ];
 
-        let root_w = to_wide_null(&cfg.sync_root_path);
+        let root_w = to_wide_null(sync_root_path);
         let key = unsafe {
             CfConnectSyncRoot(
                 PCWSTR(root_w.as_ptr()),
@@ -381,9 +419,27 @@ impl CfApiConnection {
 
         info!(
             "Connected CFAPI Sync Root callbacks (FETCH_PLACEHOLDERS + FETCH_DATA) on {}",
-            cfg.sync_root_path
+            sync_root_path
         );
         Ok(Self { key, _ctx: ctx })
+    }
+
+    #[allow(dead_code)]
+    pub fn connect(
+        cfg: &CfApiConfig,
+        rcd_base_url: String,
+        remote_name: String,
+        rt_handle: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        Self::connect_for_remote(
+            cfg,
+            &cfg.sync_root_path,
+            &cfg.display_name,
+            None,
+            rcd_base_url,
+            remote_name,
+            rt_handle,
+        )
     }
 }
 
@@ -758,6 +814,21 @@ mod non_windows {
     pub struct CfApiConnection;
 
     impl CfApiConnection {
+        pub fn connect_for_remote(
+            _cfg: &CfApiConfig,
+            _sync_root_path: &str,
+            _display_name: &str,
+            _identity_suffix: Option<&str>,
+            _rcd_base_url: String,
+            _remote_name: String,
+            _rt_handle: tokio::runtime::Handle,
+        ) -> Result<Self> {
+            Err(anyhow!(
+                "Windows Cloud Files API (CFAPI) is Windows-only; use the native FUSE/NFS mount on Linux/macOS."
+            ))
+        }
+
+        #[allow(dead_code)]
         pub fn connect(
             _cfg: &CfApiConfig,
             _rcd_base_url: String,

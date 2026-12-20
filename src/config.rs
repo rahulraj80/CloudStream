@@ -123,6 +123,50 @@ impl Default for UiConfig {
     }
 }
 
+/// Multi-remote offline folder mapping strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderMappingMode {
+    /// Each offline folder maps to its assigned backend (or "*" for Mirror on that folder).
+    PerRemote,
+    /// Mirror every configured offline folder sequentially to all sync-enabled remotes.
+    MirrorAll,
+}
+
+impl Default for FolderMappingMode {
+    fn default() -> Self {
+        Self::PerRemote
+    }
+}
+
+/// Per-account streaming & offline sync settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteProfile {
+    /// Remote name inside `rclone.conf` (e.g. "onedrive", "gdrive")
+    pub name: String,
+    /// Include this remote in offline bisync (Smart Sync / Scheduled Sync)
+    #[serde(default = "default_true")]
+    pub sync_enabled: bool,
+    /// Stream this remote as an on-demand virtual drive (WinFsp / FUSE3 / NFS)
+    #[serde(default)]
+    pub mount_enabled: bool,
+    /// Drive letter on Windows (e.g. "O:") or mount directory on Linux/macOS
+    #[serde(default)]
+    pub mount_target: String,
+    /// Display volume name on Windows
+    #[serde(default)]
+    pub volume_name: String,
+    /// Enable Windows Explorer Cloud Files API (CFAPI) placeholders with Pin/Unpin
+    #[serde(default)]
+    pub cfapi_enabled: bool,
+    /// Local NTFS folder registered for this remote's CFAPI Sync Root
+    #[serde(default)]
+    pub cfapi_sync_root: String,
+    /// Local folder root for separate offline sync folders owned solely by this remote
+    #[serde(default)]
+    pub offline_root: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub rclone: RcloneConfig,
@@ -136,6 +180,9 @@ pub struct AppConfig {
     pub bisync: BisyncConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    /// Configured per-account streaming & sync profiles (primary remote first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<RemoteProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +409,12 @@ pub struct BisyncConfig {
     pub transfers: u32,
     /// Ignore patterns (lock files, OS junk)
     pub ignore_patterns: Vec<String>,
+    /// Multi-remote mapping mode: "per_remote" (default) or "mirror_all"
+    #[serde(default)]
+    pub mapping_mode: FolderMappingMode,
+    /// Optional per-folder remote assignment (`folder_key -> "<remote>" | "*"` for mirror)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_remotes: BTreeMap<String, String>,
     /// Named sync tiers (used directly in Scheduled mode, and as the folder list in Smart Sync mode)
     pub tiers: Vec<BisyncTier>,
 }
@@ -485,7 +538,7 @@ impl AppConfig {
             )
         };
 
-        Self {
+        let mut cfg = Self {
             rclone: RcloneConfig {
                 binary_path: rclone_bin,
                 config_path: rclone_conf,
@@ -540,6 +593,8 @@ impl AppConfig {
                     "- .venv/.lock".into(),
                     "- Personal Vault.lnk".into(),
                 ],
+                mapping_mode: FolderMappingMode::PerRemote,
+                folder_remotes: BTreeMap::new(),
                 tiers: vec![
                     BisyncTier {
                         name: "tier1".into(),
@@ -554,18 +609,23 @@ impl AppConfig {
                 ],
             },
             ui: UiConfig::default(),
-        }
+            remotes: Vec::new(),
+        };
+        cfg.normalize_remotes();
+        cfg
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config at {}", path.display()))?;
-            let cfg: AppConfig = toml::from_str(&text)
+            let mut cfg: AppConfig = toml::from_str(&text)
                 .with_context(|| format!("Failed to parse TOML config at {}", path.display()))?;
+            cfg.normalize_remotes();
             Ok(cfg)
         } else {
-            let cfg = Self::default_for_current_user();
+            let mut cfg = Self::default_for_current_user();
+            cfg.normalize_remotes();
             cfg.save(path)?;
             Ok(cfg)
         }
@@ -575,9 +635,279 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let toml_str = toml::to_string_pretty(self)?;
+        let mut normalized = self.clone();
+        normalized.normalize_remotes();
+        let toml_str = toml::to_string_pretty(&normalized)?;
         fs::write(path, toml_str)?;
         Ok(())
+    }
+
+    /// Normalizes `self.remotes` while preserving 100% backward compatibility with legacy single-remote fields.
+    pub fn normalize_remotes(&mut self) {
+        let base_offline = self.bisync.offline_root.trim_end_matches(&['\\', '/'][..]).to_string();
+        let base_cfapi = self.cfapi.sync_root_path.trim_end_matches(&['\\', '/'][..]).to_string();
+
+        if self.remotes.is_empty() {
+            let name = self.rclone.remote_name.trim().to_string();
+            if !name.is_empty() {
+                self.remotes.push(RemoteProfile {
+                    name,
+                    sync_enabled: true,
+                    mount_enabled: self.winfsp.enabled,
+                    mount_target: self.winfsp.drive_letter.clone(),
+                    volume_name: if self.winfsp.volume_name.trim().is_empty() {
+                        "CloudStream".into()
+                    } else {
+                        self.winfsp.volume_name.clone()
+                    },
+                    cfapi_enabled: self.cfapi.enabled,
+                    cfapi_sync_root: self.cfapi.sync_root_path.clone(),
+                    offline_root: self.bisync.offline_root.clone(),
+                });
+            }
+        }
+
+        // Deduplicate by remote name (case-insensitive) preserving order
+        let mut seen: Vec<String> = Vec::new();
+        self.remotes.retain(|r| {
+            let key = r.name.trim().to_ascii_lowercase();
+            if key.is_empty() || seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        });
+
+        for (idx, r) in self.remotes.iter_mut().enumerate() {
+            r.name = r.name.trim().to_string();
+            if r.volume_name.trim().is_empty() {
+                r.volume_name = if idx == 0 {
+                    "CloudStream".into()
+                } else {
+                    format!("CloudStream - {}", r.name)
+                };
+            }
+            if r.offline_root.trim().is_empty() {
+                r.offline_root = if idx == 0 {
+                    self.bisync.offline_root.clone()
+                } else if !base_offline.is_empty() {
+                    format!("{}_{}", base_offline, sanitize_segment(&r.name))
+                } else {
+                    format!("CloudStream_Offline_{}", sanitize_segment(&r.name))
+                };
+            }
+            if r.cfapi_sync_root.trim().is_empty() {
+                r.cfapi_sync_root = if idx == 0 {
+                    self.cfapi.sync_root_path.clone()
+                } else if !base_cfapi.is_empty() {
+                    format!("{} - {}", base_cfapi, sanitize_segment(&r.name))
+                } else {
+                    format!("CloudStream - {}", sanitize_segment(&r.name))
+                };
+            }
+            if r.mount_target.trim().is_empty() {
+                #[cfg(windows)]
+                {
+                    if idx == 0 && !self.winfsp.drive_letter.trim().is_empty() {
+                        r.mount_target = self.winfsp.drive_letter.clone();
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let base_mount = self.winfsp.drive_letter.trim_end_matches('/');
+                    r.mount_target = if idx == 0 {
+                        self.winfsp.drive_letter.clone()
+                    } else if !base_mount.is_empty() {
+                        format!("{}/{}", base_mount, sanitize_segment(&r.name))
+                    } else {
+                        format!("~/CloudStream/{}", sanitize_segment(&r.name))
+                    };
+                }
+            }
+        }
+
+        // Keep legacy single-remote fields mirrored from primary remote (index 0)
+        if let Some(primary) = self.remotes.first() {
+            self.rclone.remote_name = primary.name.clone();
+            self.winfsp.enabled = primary.mount_enabled;
+            if !primary.mount_target.trim().is_empty() {
+                self.winfsp.drive_letter = primary.mount_target.clone();
+            }
+            self.winfsp.volume_name = primary.volume_name.clone();
+            self.cfapi.enabled = primary.cfapi_enabled;
+            if !primary.cfapi_sync_root.trim().is_empty() {
+                self.cfapi.sync_root_path = primary.cfapi_sync_root.clone();
+            }
+        }
+    }
+
+    /// Splits a folder entry of the form `"remote::path"` into `(Some("remote"), "path")`,
+    /// or `(None, entry)` for plain paths.
+    pub fn parse_folder_entry(entry: &str) -> (Option<&str>, &str) {
+        if let Some((rem, rel)) = entry.split_once("::") {
+            let rem_t = rem.trim();
+            let rel_t = rel.trim().trim_start_matches('/');
+            if !rem_t.is_empty() && !rel_t.is_empty() {
+                return (Some(rem_t), rel_t);
+            }
+        }
+        (None, entry.trim().trim_start_matches('/'))
+    }
+
+    /// Returns the assigned remote key (`"*"` for Mirror All Active Remotes, or a specific remote name).
+    pub fn assigned_remote_for(&self, folder_entry: &str) -> String {
+        if let (Some(prefix_rem), _) = Self::parse_folder_entry(folder_entry) {
+            return prefix_rem.to_string();
+        }
+        if let Some((_, val)) = self
+            .bisync
+            .folder_remotes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(folder_entry))
+        {
+            if !val.trim().is_empty() {
+                return val.trim().to_string();
+            }
+        }
+        self.remotes
+            .first()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| self.rclone.remote_name.clone())
+    }
+
+    pub fn set_folder_remote(&mut self, folder_entry: &str, remote_target: &str) {
+        self.bisync
+            .folder_remotes
+            .retain(|k, _| !k.eq_ignore_ascii_case(folder_entry));
+        let clean_target = remote_target.trim();
+        let primary = self
+            .remotes
+            .first()
+            .map(|r| r.name.as_str())
+            .unwrap_or(&self.rclone.remote_name);
+        if clean_target == "*" || (!clean_target.is_empty() && !clean_target.eq_ignore_ascii_case(primary)) {
+            self.bisync
+                .folder_remotes
+                .insert(folder_entry.to_string(), clean_target.to_string());
+        }
+    }
+
+    /// Resolves `(RemoteProfile, clean_remote_rel_path, local_folder_path)` targets for a folder entry.
+    pub fn target_remotes_for_folder(&self, entry: &str) -> Vec<(RemoteProfile, String, PathBuf)> {
+        let mut cfg = self.clone();
+        cfg.normalize_remotes();
+        let (prefix_rem, rel_raw) = Self::parse_folder_entry(entry);
+        let rel = rel_raw.replace('\\', "/").trim_matches('/').to_string();
+        if rel.is_empty() {
+            return Vec::new();
+        }
+
+        let join_local = |root: &str| -> PathBuf {
+            rel.split('/')
+                .filter(|s| !s.is_empty())
+                .fold(PathBuf::from(root), |acc, seg| acc.join(seg))
+        };
+
+        let shared_local = join_local(&cfg.bisync.offline_root);
+        let sync_enabled_remotes: Vec<RemoteProfile> = cfg
+            .remotes
+            .iter()
+            .filter(|r| r.sync_enabled)
+            .cloned()
+            .collect();
+
+        match cfg.bisync.mapping_mode {
+            FolderMappingMode::MirrorAll => {
+                if sync_enabled_remotes.is_empty() {
+                    if let Some(first) = cfg.remotes.first() {
+                        return vec![(first.clone(), rel, shared_local)];
+                    }
+                    return Vec::new();
+                }
+                sync_enabled_remotes
+                    .into_iter()
+                    .map(|r| (r, rel.clone(), shared_local.clone()))
+                    .collect()
+            }
+            FolderMappingMode::PerRemote => {
+                let target_key = prefix_rem
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        cfg.bisync
+                            .folder_remotes
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(entry))
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        cfg.remotes
+                            .first()
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| cfg.rclone.remote_name.clone())
+                    });
+
+                if target_key.trim() == "*" {
+                    return sync_enabled_remotes
+                        .into_iter()
+                        .map(|r| (r, rel.clone(), shared_local.clone()))
+                        .collect();
+                }
+
+                if let Some((idx, profile)) = cfg
+                    .remotes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| r.name.eq_ignore_ascii_case(&target_key))
+                {
+                    let local_path = if idx == 0 {
+                        shared_local
+                    } else {
+                        join_local(&profile.offline_root)
+                    };
+                    vec![(profile.clone(), rel, local_path)]
+                } else {
+                    // Fallback to remote name even if not yet listed in `remotes`
+                    let fallback = RemoteProfile {
+                        name: target_key.clone(),
+                        sync_enabled: true,
+                        mount_enabled: false,
+                        mount_target: String::new(),
+                        volume_name: format!("CloudStream - {}", target_key),
+                        cfapi_enabled: false,
+                        cfapi_sync_root: String::new(),
+                        offline_root: format!(
+                            "{}_{}",
+                            cfg.bisync.offline_root.trim_end_matches(&['\\', '/'][..]),
+                            sanitize_segment(&target_key)
+                        ),
+                    };
+                    let lp = join_local(&fallback.offline_root);
+                    vec![(fallback, rel, lp)]
+                }
+            }
+        }
+    }
+
+    /// Returns unique local offline roots that should be monitored by passive kernel watchers.
+    pub fn all_offline_roots(&self) -> Vec<String> {
+        let mut out = vec![self.bisync.offline_root.clone()];
+        for r in &self.remotes {
+            if !r.offline_root.trim().is_empty()
+                && !out.iter().any(|x| x.eq_ignore_ascii_case(&r.offline_root))
+            {
+                out.push(r.offline_root.clone());
+            }
+        }
+        out
+    }
+
+    /// Finds the primary remote profile (index 0).
+    pub fn primary_remote_name(&self) -> &str {
+        self.remotes
+            .first()
+            .map(|r| r.name.as_str())
+            .unwrap_or(&self.rclone.remote_name)
     }
 
     /// Returns a deduplicated list of all configured offline folders across all tiers.
@@ -621,4 +951,16 @@ impl AppConfig {
         }
         self.bisync.tiers[target_tier_idx].folders.push(clean);
     }
+}
+
+pub fn sanitize_segment(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }

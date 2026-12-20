@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, BisyncTier, PerformanceProfile, SyncMode, ThemePreference, ThermalPolicy};
+use crate::config::{
+    AppConfig, BisyncTier, FolderMappingMode, PerformanceProfile, RemoteProfile, SyncMode,
+    ThemePreference, ThermalPolicy,
+};
 use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
 use crate::smart_sync::{FolderActivity, SmartActivityLedger};
 use anyhow::{anyhow, Result};
@@ -12,7 +15,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
+
+/// Signal sent from IPC to the daemon's `EngineManager` to hot-reload `rcd`, mounts, and CFAPI roots.
+#[derive(Debug, Clone)]
+pub enum EngineControlCmd {
+    Reload,
+}
+
+pub type EngineControlSender = UnboundedSender<EngineControlCmd>;
 
 /// Returns the localhost IPC port derived cleanly from `rcd_port` (default `55722`).
 pub fn ipc_port_for(cfg: &AppConfig) -> u16 {
@@ -41,7 +53,12 @@ pub enum UiAction {
     SetTelemetryRecording { enabled: bool, sample_secs: u64 },
     ClearHistory,
     ClearLogs,
-    AddFolder { folder: String, tier_idx: usize },
+    AddFolder {
+        folder: String,
+        tier_idx: usize,
+        #[serde(default)]
+        remote_target: Option<String>,
+    },
     RemoveFolder { folder: String },
     UpdateSmartSchedule {
         tier0_minutes: u64,
@@ -63,8 +80,21 @@ pub enum UiAction {
         folder: String,
         tier_idx: usize,
     },
+    SetFolderMappingMode(FolderMappingMode),
+    SetFolderRemote {
+        folder: String,
+        remote_target: String,
+    },
     SetTheme(ThemePreference),
     SaveAppSettings(AppConfig),
+    ReloadEngines,
+    SetRcloneBinaryAndReload {
+        binary_path: String,
+        config_path: Option<String>,
+    },
+    SaveRemotesAndReload {
+        remotes: Vec<RemoteProfile>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +113,7 @@ pub async fn spawn_ipc_server(
     state: Arc<Mutex<RuntimeState>>,
     ledger: Arc<Mutex<SmartActivityLedger>>,
     cmd_tx: SyncCommandSender,
+    engine_tx: EngineControlSender,
     shutdown: Arc<AtomicBool>,
 ) {
     let addr = format!("127.0.0.1:{}", port);
@@ -106,8 +137,9 @@ pub async fn spawn_ipc_server(
                     let state = state.clone();
                     let ledger = ledger.clone();
                     let cmd_tx = cmd_tx.clone();
+                    let engine_tx = engine_tx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(&mut stream, &cfg, &cfg_path, &state, &ledger, &cmd_tx).await;
+                        let _ = handle_connection(&mut stream, &cfg, &cfg_path, &state, &ledger, &cmd_tx, &engine_tx).await;
                     });
                 }
             }
@@ -123,6 +155,7 @@ async fn handle_connection(
     state: &Arc<Mutex<RuntimeState>>,
     ledger: &Arc<Mutex<SmartActivityLedger>>,
     cmd_tx: &SyncCommandSender,
+    engine_tx: &EngineControlSender,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -184,7 +217,7 @@ async fn handle_connection(
     } else if first_line.starts_with("POST /action") {
         match serde_json::from_slice::<UiAction>(body) {
             Ok(action) => {
-                let res = apply_action(action, cfg, cfg_path, state, cmd_tx);
+                let res = apply_action(action, cfg, cfg_path, state, cmd_tx, engine_tx);
                 (
                     "HTTP/1.1 200 OK",
                     serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()),
@@ -255,6 +288,7 @@ fn apply_action(
     cfg_path: &PathBuf,
     state: &Arc<Mutex<RuntimeState>>,
     cmd_tx: &SyncCommandSender,
+    engine_tx: &EngineControlSender,
 ) -> ActionResponse {
     match action {
         UiAction::SyncAllNow => {
@@ -341,7 +375,11 @@ fn apply_action(
                 message: "Cleared activity log.".into(),
             }
         }
-        UiAction::AddFolder { folder, tier_idx } => {
+        UiAction::AddFolder {
+            folder,
+            tier_idx,
+            remote_target,
+        } => {
             let clean = folder.trim().replace('\\', "/").trim_matches('/').to_string();
             if !clean.is_empty() {
                 let mut c = cfg.lock().unwrap();
@@ -358,7 +396,10 @@ fn apply_action(
                     .iter()
                     .any(|f| f.eq_ignore_ascii_case(&clean))
                 {
-                    c.bisync.tiers[tier_idx].folders.push(clean);
+                    c.bisync.tiers[tier_idx].folders.push(clean.clone());
+                }
+                if let Some(rt) = remote_target {
+                    c.set_folder_remote(&clean, &rt);
                 }
             }
             persist_config(cfg, cfg_path, state)
@@ -486,6 +527,94 @@ fn apply_action(
                 resp.message = format!("Theme set to {:?}.", theme);
             }
             resp
+        }
+        UiAction::SetFolderMappingMode(mode) => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.bisync.mapping_mode = mode;
+            }
+            let desc = match mode {
+                FolderMappingMode::PerRemote => "Separate Folders per Remote",
+                FolderMappingMode::MirrorAll => "Mirror Same Folders to Every Active Remote",
+            };
+            state
+                .lock()
+                .unwrap()
+                .push_log(format!("Folder mapping mode set to '{}'.", desc));
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = format!("Folder mapping set to: {}.", desc);
+            }
+            resp
+        }
+        UiAction::SetFolderRemote {
+            folder,
+            remote_target,
+        } => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.set_folder_remote(&folder, &remote_target);
+            }
+            let label = if remote_target.trim() == "*" {
+                "All Active Remotes (Mirror)".to_string()
+            } else {
+                remote_target.clone()
+            };
+            state
+                .lock()
+                .unwrap()
+                .push_log(format!("Assigned '{}' -> {}", folder, label));
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = format!("Assigned '{}' to {}.", folder, label);
+            }
+            resp
+        }
+        UiAction::ReloadEngines => {
+            let _ = engine_tx.send(EngineControlCmd::Reload);
+            ActionResponse {
+                ok: true,
+                message: "Reloading cloud streaming engines...".into(),
+            }
+        }
+        UiAction::SetRcloneBinaryAndReload {
+            binary_path,
+            config_path,
+        } => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.rclone.binary_path = binary_path;
+                if let Some(cp) = config_path {
+                    c.rclone.config_path = cp;
+                }
+            }
+            let resp = persist_config(cfg, cfg_path, state);
+            let _ = engine_tx.send(EngineControlCmd::Reload);
+            if resp.ok {
+                ActionResponse {
+                    ok: true,
+                    message: "Updated rclone path and reloaded cloud engines!".into(),
+                }
+            } else {
+                resp
+            }
+        }
+        UiAction::SaveRemotesAndReload { remotes } => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.remotes = remotes;
+                c.normalize_remotes();
+            }
+            let resp = persist_config(cfg, cfg_path, state);
+            let _ = engine_tx.send(EngineControlCmd::Reload);
+            if resp.ok {
+                ActionResponse {
+                    ok: true,
+                    message: "Saved cloud accounts & streaming settings; reloading drives live!".into(),
+                }
+            } else {
+                resp
+            }
         }
         UiAction::SaveAppSettings(new_cfg) => {
             let restart_needed = {

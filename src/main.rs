@@ -4,6 +4,7 @@ mod gui;
 mod ipc;
 mod rclone_backend;
 mod scheduler;
+mod setup;
 mod smart_sync;
 mod startup;
 mod thermal;
@@ -78,6 +79,8 @@ enum Commands {
     SmartStatus,
     /// Lightweight elevated telemetry publisher: writes live SSD temps + I/O counters to ProgramData for non-admin sessions
     ThermalDaemon,
+    /// Install & start the elevated CloudStream-ThermalDaemon scheduled task (invoked via UAC from GUI or admin shell)
+    InstallThermalDaemon,
     /// Register the Windows Cloud Files API (CldFlt) Sync Root and populate top-level placeholders
     RegisterRoot,
     /// Unregister the Windows Cloud Files API Sync Root
@@ -126,6 +129,7 @@ impl Drop for InstanceGuard {
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 struct InstanceGuard(std::fs::File);
 
 /// Ensures only ONE process with `lock_name` runs per desktop user session.
@@ -379,6 +383,11 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::InstallThermalDaemon => {
+            let msg = setup::install_thermal_daemon_elevated(&cfg_path)?;
+            println!("{}", msg);
+        }
+
         Commands::RegisterRoot => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
             rt.block_on(async {
@@ -482,11 +491,198 @@ fn main() -> Result<()> {
             let ledger = Arc::new(Mutex::new(SmartActivityLedger::load_or_init(&cfg)));
             let shutdown = Arc::new(AtomicBool::new(false));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<ipc::EngineControlCmd>();
 
             state
                 .lock()
                 .unwrap()
                 .push_log(format!("CloudStream v{} started.", env!("CARGO_PKG_VERSION")));
+
+            // Helper: starts/reloads rclone rcd, all enabled virtual mounts, CFAPI Sync Roots & offline watchers
+            struct LiveEngines {
+                backend: RcloneBackend,
+                mounts: Vec<WinFspMount>,
+                cfapi_conns: Vec<cfapi::CfApiConnection>,
+                watched_offline_roots: Vec<String>,
+                watcher_shutdowns: Vec<Arc<AtomicBool>>,
+            }
+
+            async fn boot_engines(
+                cfg: &AppConfig,
+                bg_cfg: &Arc<Mutex<AppConfig>>,
+                bg_state: &Arc<Mutex<RuntimeState>>,
+                bg_ledger: &Arc<Mutex<SmartActivityLedger>>,
+                bg_shutdown: &Arc<AtomicBool>,
+                rt_handle: &tokio::runtime::Handle,
+                existing_watched_roots: &mut Vec<String>,
+                existing_cfapi_shutdowns: &mut Vec<Arc<AtomicBool>>,
+            ) -> (RcloneBackend, Vec<WinFspMount>, Vec<cfapi::CfApiConnection>) {
+                let mut rclone_cfg = cfg.rclone.clone();
+                if let Some((found_bin, _)) = setup::detect_rclone_binary(&rclone_cfg.binary_path) {
+                    let found_str = found_bin.to_string_lossy().into_owned();
+                    if found_str != rclone_cfg.binary_path {
+                        rclone_cfg.binary_path = found_str.clone();
+                        if let Ok(mut c) = bg_cfg.lock() {
+                            c.rclone.binary_path = found_str;
+                        }
+                    }
+                }
+
+                let mut backend = RcloneBackend::new(rclone_cfg.clone());
+                let rcd_ok = match backend.start_rcd().await {
+                    Ok(()) => {
+                        if let Ok(mut st) = bg_state.lock() {
+                            st.rcd_online = true;
+                            st.push_log("rclone rcd online.");
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        warn!("rclone rcd startup warning: {}", e);
+                        if let Ok(mut st) = bg_state.lock() {
+                            st.rcd_online = false;
+                            st.push_log(format!("rclone rcd standby: {}", e));
+                        }
+                        false
+                    }
+                };
+
+                let mut mounts: Vec<WinFspMount> = Vec::new();
+                let mut active_mounts: Vec<(String, String)> = Vec::new();
+                let mut cfapi_conns: Vec<cfapi::CfApiConnection> = Vec::new();
+                let mut active_cfapi_roots: Vec<(String, String)> = Vec::new();
+
+                if rcd_ok {
+                    let detected_remotes =
+                        setup::list_remotes(&rclone_cfg.binary_path, &rclone_cfg.config_path)
+                            .unwrap_or_default();
+
+                    for (idx, rem) in cfg.remotes.iter().enumerate() {
+                        let rem_exists = detected_remotes.is_empty()
+                            || detected_remotes
+                                .iter()
+                                .any(|d| d.name.eq_ignore_ascii_case(&rem.name));
+                        if !rem_exists {
+                            continue;
+                        }
+
+                        if rem.mount_enabled && !rem.mount_target.trim().is_empty() {
+                            let mut rem_rc = rclone_cfg.clone();
+                            rem_rc.remote_name = rem.name.clone();
+                            let mut mcfg = cfg.winfsp.clone();
+                            mcfg.enabled = true;
+                            mcfg.drive_letter = rem.mount_target.clone();
+                            mcfg.volume_name = rem.volume_name.clone();
+                            let mut m = WinFspMount::new(rem_rc, mcfg);
+                            match m.start() {
+                                Ok(()) => {
+                                    active_mounts.push((rem.name.clone(), rem.mount_target.clone()));
+                                    if let Ok(mut st) = bg_state.lock() {
+                                        st.push_log(format!(
+                                            "{} mount {} ready for '{}'.",
+                                            winfsp::mount_engine_name(),
+                                            rem.mount_target,
+                                            rem.name
+                                        ));
+                                    }
+                                    mounts.push(m);
+                                }
+                                Err(e) => {
+                                    warn!("Mount warning [{}]: {}", rem.name, e);
+                                    if let Ok(mut st) = bg_state.lock() {
+                                        st.push_log(format!("Mount warning [{}]: {}", rem.name, e));
+                                    }
+                                }
+                            }
+                        }
+
+                        if rem.cfapi_enabled && !rem.cfapi_sync_root.trim().is_empty() {
+                            let suffix = if idx == 0 {
+                                None
+                            } else {
+                                Some(rem.name.as_str())
+                            };
+                            let disp_name = if idx == 0 {
+                                cfg.cfapi.display_name.clone()
+                            } else {
+                                format!("CloudStream ({})", rem.name)
+                            };
+                            match cfapi::CfApiConnection::connect_for_remote(
+                                &cfg.cfapi,
+                                &rem.cfapi_sync_root,
+                                &disp_name,
+                                suffix,
+                                backend.base_url().to_string(),
+                                rem.name.clone(),
+                                rt_handle.clone(),
+                            ) {
+                                Ok(conn) => {
+                                    active_cfapi_roots
+                                        .push((rem.name.clone(), rem.cfapi_sync_root.clone()));
+                                    if let Ok(mut st) = bg_state.lock() {
+                                        st.push_log(format!(
+                                            "CFAPI Sync Root connected [{}] at {}",
+                                            rem.name, rem.cfapi_sync_root
+                                        ));
+                                    }
+                                    if cfg.cfapi.upload_watcher_enabled {
+                                        let wsh = Arc::new(AtomicBool::new(false));
+                                        let (up_tx, up_rx) = mpsc::unbounded_channel();
+                                        smart_sync::spawn_cfapi_upload_watcher(
+                                            rem.cfapi_sync_root.clone(),
+                                            up_tx,
+                                            wsh.clone(),
+                                        );
+                                        tokio::spawn(scheduler::spawn_cfapi_upload_worker(
+                                            rem.name.clone(),
+                                            rem.cfapi_sync_root.clone(),
+                                            bg_cfg.clone(),
+                                            bg_state.clone(),
+                                            up_rx,
+                                            wsh.clone(),
+                                        ));
+                                        existing_cfapi_shutdowns.push(wsh);
+                                    }
+                                    cfapi_conns.push(conn);
+                                }
+                                Err(e) => {
+                                    warn!("CFAPI warning [{}]: {}", rem.name, e);
+                                    if let Ok(mut st) = bg_state.lock() {
+                                        st.push_log(format!("CFAPI note [{}]: {}", rem.name, e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut st) = bg_state.lock() {
+                    st.winfsp_mounted = !active_mounts.is_empty();
+                    st.cfapi_connected = !active_cfapi_roots.is_empty();
+                    st.active_mounts = active_mounts;
+                    st.active_cfapi_roots = active_cfapi_roots;
+                }
+
+                if cfg.bisync.enabled {
+                    let folders = cfg.all_offline_folders();
+                    for root in cfg.all_offline_roots() {
+                        if !existing_watched_roots
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&root))
+                        {
+                            smart_sync::spawn_offline_activity_watcher(
+                                root.clone(),
+                                folders.clone(),
+                                bg_ledger.clone(),
+                                bg_shutdown.clone(),
+                            );
+                            existing_watched_roots.push(root);
+                        }
+                    }
+                }
+
+                (backend, mounts, cfapi_conns)
+            }
 
             // Start background async engines inside the Tokio runtime (ZERO OpenGL/winit in daemon!)
             let bg_cfg = cfg_shared.clone();
@@ -494,126 +690,109 @@ fn main() -> Result<()> {
             let bg_state = state.clone();
             let bg_ledger = ledger.clone();
             let bg_cmd_tx = cmd_tx.clone();
+            let bg_engine_tx = engine_tx.clone();
             let bg_shutdown = shutdown.clone();
             let rt_handle = rt.handle().clone();
 
-            let (mut backend, mut winfsp_mount, _cfapi_conn) = rt.block_on(async {
-                let mut backend = RcloneBackend::new(cfg.rclone.clone());
-                match backend.start_rcd().await {
-                    Ok(()) => {
-                        if let Ok(mut st) = bg_state.lock() {
-                            st.rcd_online = true;
-                            st.push_log("rclone rcd online.");
-                        }
-                    }
-                    Err(e) => {
-                        warn!("rclone rcd startup warning: {}", e);
-                        if let Ok(mut st) = bg_state.lock() {
-                            st.push_log(format!("rclone rcd warning: {}", e));
-                        }
-                    }
-                }
-
-                let mut winfsp_mount = WinFspMount::new(cfg.rclone.clone(), cfg.winfsp.clone());
-                if cfg.winfsp.enabled {
-                    match winfsp_mount.start() {
-                        Ok(()) => {
-                            if let Ok(mut st) = bg_state.lock() {
-                                st.winfsp_mounted = true;
-                                st.push_log(format!(
-                                    "{} mount {} ready.",
-                                    winfsp::mount_engine_name(),
-                                    cfg.winfsp.drive_letter
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Mount warning: {}", e);
-                            if let Ok(mut st) = bg_state.lock() {
-                                st.push_log(format!("Mount warning: {}", e));
-                            }
-                        }
-                    }
-                }
-
-                let cfapi_conn = if cfg.cfapi.enabled {
-                    match cfapi::CfApiConnection::connect(
-                        &cfg.cfapi,
-                        backend.base_url().to_string(),
-                        backend.remote_name().to_string(),
-                        rt_handle.clone(),
-                    ) {
-                        Ok(conn) => {
-                            if let Ok(mut st) = bg_state.lock() {
-                                st.cfapi_connected = true;
-                                st.push_log(format!(
-                                    "CFAPI Sync Root connected at {} (on-demand browsing ready)",
-                                    cfg.cfapi.sync_root_path
-                                ));
-                            }
-                            if cfg.cfapi.upload_watcher_enabled {
-                                let (up_tx, up_rx) = mpsc::unbounded_channel();
-                                smart_sync::spawn_cfapi_upload_watcher(
-                                    cfg.cfapi.sync_root_path.clone(),
-                                    up_tx,
-                                    bg_shutdown.clone(),
-                                );
-                                tokio::spawn(scheduler::spawn_cfapi_upload_worker(
-                                    bg_cfg.clone(),
-                                    bg_state.clone(),
-                                    up_rx,
-                                    bg_shutdown.clone(),
-                                ));
-                            }
-                            Some(conn)
-                        }
-                        Err(e) => {
-                            warn!("CFAPI Sync Root warning: {}", e);
-                            if let Ok(mut st) = bg_state.lock() {
-                                st.push_log(format!("CFAPI note: {}", e));
-                            }
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                if cfg.bisync.enabled {
-                    smart_sync::spawn_offline_activity_watcher(
-                        cfg.bisync.offline_root.clone(),
-                        cfg.all_offline_folders(),
-                        bg_ledger.clone(),
-                        bg_shutdown.clone(),
-                    );
-                }
-
-                tokio::spawn(scheduler::spawn_thermal_monitor(
-                    cfg.clone(),
-                    bg_state.clone(),
-                    bg_shutdown.clone(),
+            let engines = Arc::new(Mutex::new({
+                let mut watched_roots = Vec::new();
+                let mut watcher_sh = Vec::new();
+                let (b, m, c) = rt.block_on(boot_engines(
+                    &cfg,
+                    &bg_cfg,
+                    &bg_state,
+                    &bg_ledger,
+                    &bg_shutdown,
+                    &rt_handle,
+                    &mut watched_roots,
+                    &mut watcher_sh,
                 ));
+                LiveEngines {
+                    backend: b,
+                    mounts: m,
+                    cfapi_conns: c,
+                    watched_offline_roots: watched_roots,
+                    watcher_shutdowns: watcher_sh,
+                }
+            }));
 
-                tokio::spawn(scheduler::run_sync_orchestrator(
-                    bg_cfg.clone(),
-                    bg_state.clone(),
-                    bg_ledger.clone(),
-                    cmd_rx,
-                    bg_shutdown.clone(),
-                ));
+            // Spawn background engine hot-reload listener
+            {
+                let eng = engines.clone();
+                let bg_cfg = cfg_shared.clone();
+                let bg_state = state.clone();
+                let bg_ledger = ledger.clone();
+                let bg_shutdown = shutdown.clone();
+                let rt_h = rt.handle().clone();
+                rt.spawn(async move {
+                    while !bg_shutdown.load(Ordering::Relaxed) {
+                        tokio::select! {
+                            Some(ipc::EngineControlCmd::Reload) = engine_rx.recv() => {
+                                info!("Hot-reloading CloudStream streaming engines...");
+                                let (old_watched, old_sh) = {
+                                    let mut g = eng.lock().unwrap();
+                                    for sh in g.watcher_shutdowns.drain(..) {
+                                        sh.store(true, Ordering::Relaxed);
+                                    }
+                                    for m in g.mounts.iter_mut() {
+                                        m.stop();
+                                    }
+                                    g.mounts.clear();
+                                    g.cfapi_conns.clear();
+                                    g.backend.stop();
+                                    (g.watched_offline_roots.clone(), Vec::new())
+                                };
+                                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                let cfg_snap = bg_cfg.lock().unwrap().clone();
+                                let mut watched = old_watched;
+                                let mut wsh = old_sh;
+                                let (b, m, c) = boot_engines(
+                                    &cfg_snap,
+                                    &bg_cfg,
+                                    &bg_state,
+                                    &bg_ledger,
+                                    &bg_shutdown,
+                                    &rt_h,
+                                    &mut watched,
+                                    &mut wsh,
+                                ).await;
+                                let mut g = eng.lock().unwrap();
+                                g.backend = b;
+                                g.mounts = m;
+                                g.cfapi_conns = c;
+                                g.watched_offline_roots = watched;
+                                g.watcher_shutdowns = wsh;
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+                        }
+                    }
+                });
+            }
 
-                tokio::spawn(ipc::spawn_ipc_server(
-                    ipc_port,
-                    bg_cfg.clone(),
-                    bg_cfg_path,
-                    bg_state.clone(),
-                    bg_ledger.clone(),
-                    bg_cmd_tx,
-                    bg_shutdown.clone(),
-                ));
+            rt.spawn(scheduler::spawn_thermal_monitor(
+                cfg.clone(),
+                bg_state.clone(),
+                bg_shutdown.clone(),
+            ));
 
-                (backend, winfsp_mount, cfapi_conn)
-            });
+            rt.spawn(scheduler::run_sync_orchestrator(
+                bg_cfg.clone(),
+                bg_state.clone(),
+                bg_ledger.clone(),
+                cmd_rx,
+                bg_shutdown.clone(),
+            ));
+
+            rt.spawn(ipc::spawn_ipc_server(
+                ipc_port,
+                bg_cfg.clone(),
+                bg_cfg_path,
+                bg_state.clone(),
+                bg_ledger.clone(),
+                bg_cmd_tx,
+                bg_engine_tx,
+                bg_shutdown.clone(),
+            ));
 
             // Launch native System Tray (left-click spawns short-lived `cloudstream ui`)
             let cfg_path_str = cfg_path.to_string_lossy().into_owned();
@@ -644,8 +823,17 @@ fn main() -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
 
-            winfsp_mount.stop();
-            backend.stop();
+            if let Ok(mut g) = engines.lock() {
+                for sh in g.watcher_shutdowns.drain(..) {
+                    sh.store(true, Ordering::Relaxed);
+                }
+                for m in g.mounts.iter_mut() {
+                    m.stop();
+                }
+                g.mounts.clear();
+                g.cfapi_conns.clear();
+                g.backend.stop();
+            };
         }
     }
 

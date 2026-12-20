@@ -45,6 +45,12 @@ pub struct RuntimeState {
     pub rcd_online: bool,
     pub winfsp_mounted: bool,
     pub cfapi_connected: bool,
+    /// Multi-remote live active mounts `(remote_name, mount_target)`
+    #[serde(default)]
+    pub active_mounts: Vec<(String, String)>,
+    /// Multi-remote live active CFAPI Sync Roots `(remote_name, sync_root_path)`
+    #[serde(default)]
+    pub active_cfapi_roots: Vec<(String, String)>,
     /// In-memory activity log ring buffer (last 200 events)
     pub logs: VecDeque<String>,
 }
@@ -74,6 +80,8 @@ impl RuntimeState {
             rcd_online: false,
             winfsp_mounted: false,
             cfapi_connected: false,
+            active_mounts: Vec::new(),
+            active_cfapi_roots: Vec::new(),
             logs: VecDeque::with_capacity(200),
         }
     }
@@ -305,8 +313,10 @@ pub async fn spawn_thermal_monitor(
     }
 }
 
-/// Debounced consumer for files saved anywhere inside the CFAPI Sync Root (e.g. `C:\Users\<user>\CloudStream`).
+/// Debounced consumer for files saved anywhere inside a remote's CFAPI Sync Root.
 pub async fn spawn_cfapi_upload_worker(
+    remote_name: String,
+    sync_root: String,
     cfg: Arc<Mutex<AppConfig>>,
     state: Arc<Mutex<RuntimeState>>,
     mut rx: UnboundedReceiver<String>,
@@ -326,11 +336,10 @@ pub async fn spawn_cfapi_upload_worker(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
 
-        let (debounce_secs, sync_root, rclone_cfg) = {
+        let (debounce_secs, rclone_cfg) = {
             let c = cfg.lock().unwrap();
             (
                 c.cfapi.upload_debounce_secs.max(2),
-                c.cfapi.sync_root_path.clone(),
                 c.rclone.clone(),
             )
         };
@@ -363,21 +372,22 @@ pub async fn spawn_cfapi_upload_worker(
             pending.remove(&rel);
             let local_file = PathBuf::from(&sync_root).join(rel.replace('/', "\\"));
             let rc = rclone_cfg.clone();
+            let rem = remote_name.clone();
             let rel_clone = rel.clone();
             let bw = bwlimit.to_string();
             let st_clone = state.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let backend = RcloneBackend::new(rc);
-                match backend.upload_single_file(&local_file, &rel_clone, &bw) {
+                match backend.upload_single_file_to_remote(&rem, &local_file, &rel_clone, &bw) {
                     Ok(()) => {
                         if let Ok(mut st) = st_clone.lock() {
-                            st.push_log(format!("Uploaded CFAPI file: {}", rel_clone));
+                            st.push_log(format!("Uploaded CFAPI file [{}]: {}", rem, rel_clone));
                         }
                     }
                     Err(e) => {
-                        warn!("CFAPI single-file upload warning for '{}': {}", rel_clone, e);
+                        warn!("CFAPI single-file upload warning [{}] '{}': {}", rem, rel_clone, e);
                         if let Ok(mut st) = st_clone.lock() {
-                            st.push_log(format!("Upload warning ({}): {}", rel_clone, e));
+                            st.push_log(format!("Upload warning [{}] ({}): {}", rem, rel_clone, e));
                         }
                     }
                 }
@@ -591,45 +601,70 @@ pub async fn sync_single_folder(
     cfg: &AppConfig,
     state: &Arc<Mutex<RuntimeState>>,
     ledger: &Arc<Mutex<SmartActivityLedger>>,
-    folder: &str,
+    folder_entry: &str,
     bwlimit: &str,
     transfers: u32,
 ) -> bool {
-    if let Ok(mut st) = state.lock() {
-        st.is_syncing = true;
-        st.active_sync_folder = Some(folder.to_string());
+    let targets = cfg.target_remotes_for_folder(folder_entry);
+    if targets.is_empty() {
+        return false;
     }
+    let primary_name = cfg.primary_remote_name().to_string();
+    let allow_mkdir = targets.len() > 1;
+    let mut all_ok = true;
 
-    let rclone_cfg = cfg.rclone.clone();
-    let bisync_cfg = cfg.bisync.clone();
-    let f = folder.to_string();
-    let bw = bwlimit.to_string();
+    for (profile, rel_folder, local_path) in targets {
+        if let Ok(mut st) = state.lock() {
+            st.is_syncing = true;
+            st.active_sync_folder = Some(format!("{}:{}", profile.name, rel_folder));
+        }
 
-    let res = tokio::task::spawn_blocking(move || {
-        let backend = RcloneBackend::new(rclone_cfg);
-        backend.run_bisync_folder(&bisync_cfg, &f, &bw, transfers)
-    })
-    .await;
+        let rclone_cfg = cfg.rclone.clone();
+        let ignores = cfg.bisync.ignore_patterns.clone();
+        let rem_name = profile.name.clone();
+        let is_primary = rem_name.eq_ignore_ascii_case(&primary_name);
+        let rel = rel_folder.clone();
+        let lp = local_path.clone();
+        let bw = bwlimit.to_string();
 
-    let succeeded = matches!(res, Ok(Ok(())));
-    if let Ok(mut st) = state.lock() {
-        st.is_syncing = false;
-        st.active_sync_folder = None;
-        match &res {
-            Ok(Ok(())) => st.push_log(format!("Synced '{}'", folder)),
-            Ok(Err(e)) => st.push_log(format!("Sync warning '{}': {}", folder, e)),
-            Err(e) => st.push_log(format!("Sync task error '{}': {}", folder, e)),
+        let res = tokio::task::spawn_blocking(move || {
+            let backend = RcloneBackend::new(rclone_cfg);
+            backend.run_bisync_for_remote(
+                &rem_name,
+                is_primary,
+                &lp,
+                &ignores,
+                &rel,
+                &bw,
+                transfers,
+                allow_mkdir,
+            )
+        })
+        .await;
+
+        let succeeded = matches!(res, Ok(Ok(())));
+        if !succeeded {
+            all_ok = false;
+        }
+        if let Ok(mut st) = state.lock() {
+            st.is_syncing = false;
+            st.active_sync_folder = None;
+            match &res {
+                Ok(Ok(())) => st.push_log(format!("Synced [{}:{}]", profile.name, rel_folder)),
+                Ok(Err(e)) => st.push_log(format!("Sync warning [{}:{}]: {}", profile.name, rel_folder, e)),
+                Err(e) => st.push_log(format!("Sync task error [{}:{}]: {}", profile.name, rel_folder, e)),
+            }
         }
     }
 
-    if succeeded {
+    if all_ok {
         if let Ok(mut guard) = ledger.lock() {
-            guard.mark_synced(folder);
+            guard.mark_synced(folder_entry);
         }
     }
 
     tokio::time::sleep(Duration::from_secs(2)).await;
-    succeeded
+    all_ok
 }
 
 pub async fn run_cli_sync_now(cfg: &AppConfig, tier_filter: &str) {

@@ -1,9 +1,12 @@
 use crate::config::{
-    app_local_data_dir, AppConfig, BisyncTier, PerformanceProfile, SmartSyncConfig, SyncMode,
-    ThemePreference, ThermalPolicy,
+    app_local_data_dir, sanitize_segment, AppConfig, BisyncTier, FolderMappingMode,
+    PerformanceProfile, RemoteProfile, SmartSyncConfig, SyncMode, ThemePreference, ThermalPolicy,
 };
 use crate::ipc::{IpcClient, UiAction, UiSnapshot};
 use crate::scheduler::RuntimeState;
+use crate::setup::{
+    self, DetectedRemote, PrereqStatus, ProviderInfo, WizardPrompt, POPULAR_PROVIDERS,
+};
 use crate::smart_sync::{SmartActivityLedger, SmartTier};
 use crate::startup;
 use crate::thermal::{TelemetrySample, ThermalOverrideState};
@@ -12,9 +15,11 @@ use crate::winfsp;
 use anyhow::Result;
 use chrono::Local;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -150,6 +155,7 @@ fn detect_system_dark_mode(ctx: &egui::Context) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Dashboard,
+    SetupAccounts,
     Telemetry,
     SmartSync,
     PerformanceThermal,
@@ -165,6 +171,47 @@ enum TierFilter {
     Fixed(usize),
 }
 
+enum SetupBgEvent {
+    Progress(String),
+    RcloneInstalled(Result<(PathBuf, String), String>),
+    MountDriverInstalled(Result<String, String>),
+    ThermalHelperInstalled(Result<String, String>),
+    TestRemoteDone { name: String, result: Result<String, String> },
+    ProvidersLoaded(Result<Vec<ProviderInfo>, String>),
+    EditOptionsLoaded { name: String, result: Result<BTreeMap<String, String>, String> },
+    EditOptionsSaved { name: String, result: Result<(), String> },
+    DeleteRemoteDone { name: String, result: Result<(), String> },
+    WizardStep(Result<WizardPrompt, String>),
+}
+
+struct SetupUiState {
+    demo_mode: bool,
+    prereq: PrereqStatus,
+    detected_remotes: Vec<DetectedRemote>,
+    all_providers: Vec<ProviderInfo>,
+    remotes_draft: Vec<RemoteProfile>,
+    remotes_dirty: bool,
+    remote_test_status: BTreeMap<String, (bool, String)>,
+    editing_remote: Option<String>,
+    edit_kv_draft: BTreeMap<String, String>,
+    confirm_delete_remote: Option<String>,
+    bg_rx: Option<Receiver<SetupBgEvent>>,
+    bg_busy_label: Option<String>,
+    bg_cancel_pid: Arc<Mutex<Option<u32>>>,
+    // Add / Wizard state
+    add_remote_name: String,
+    add_provider_type: String,
+    add_provider_label: String,
+    provider_search: String,
+    wizard_active: bool,
+    wizard_is_reconnect: bool,
+    wizard_remote_name: String,
+    wizard_provider_type: String,
+    wizard_provider_label: String,
+    wizard_prompt: Option<WizardPrompt>,
+    wizard_answer: String,
+}
+
 pub struct CloudStreamGui {
     ipc: IpcClient,
     snap: UiSnapshot,
@@ -177,11 +224,15 @@ pub struct CloudStreamGui {
     tab: Tab,
     theme_pref: ThemePreference,
     applied_dark: Option<bool>,
+    // Setup & Accounts state
+    setup_ui: SetupUiState,
     // Smart Sync & Folders UI state
     new_folder_input: String,
     new_folder_tier: usize,
+    new_folder_remote: String,
     folder_search: String,
     tier_filter: TierFilter,
+    remote_filter: String,
     smart_draft: SmartSyncConfig,
     smart_dirty: bool,
     fixed_tiers_draft: Vec<BisyncTier>,
@@ -258,6 +309,28 @@ fn build_demo_snapshot() -> UiSnapshot {
     cfg.bisync.offline_root = r"C:\Users\Alex\CloudStream_Offline".into();
     cfg.winfsp.drive_letter = "O:".into();
     cfg.winfsp.vfs_cache_max_size = "1G".into();
+    cfg.remotes = vec![
+        RemoteProfile {
+            name: "onedrive".into(),
+            sync_enabled: true,
+            mount_enabled: true,
+            mount_target: "O:".into(),
+            volume_name: "CloudStream (OneDrive)".into(),
+            cfapi_enabled: true,
+            cfapi_sync_root: r"C:\Users\Alex\CloudStream".into(),
+            offline_root: r"C:\Users\Alex\CloudStream_Offline".into(),
+        },
+        RemoteProfile {
+            name: "gdrive".into(),
+            sync_enabled: true,
+            mount_enabled: true,
+            mount_target: "G:".into(),
+            volume_name: "CloudStream (Google Drive)".into(),
+            cfapi_enabled: true,
+            cfapi_sync_root: r"C:\Users\Alex\CloudStream - gdrive".into(),
+            offline_root: r"C:\Users\Alex\CloudStream_Offline_gdrive".into(),
+        },
+    ];
     cfg.bisync.tiers = vec![
         BisyncTier {
             name: "tier1".into(),
@@ -284,7 +357,15 @@ fn build_demo_snapshot() -> UiSnapshot {
     let mut st = RuntimeState::from_config(&cfg);
     st.rcd_online = true;
     st.winfsp_mounted = true;
-    st.cfapi_connected = false;
+    st.cfapi_connected = true;
+    st.active_mounts = vec![
+        ("onedrive".into(), "O:".into()),
+        ("gdrive".into(), "G:".into()),
+    ];
+    st.active_cfapi_roots = vec![
+        ("onedrive".into(), r"C:\Users\Alex\CloudStream".into()),
+        ("gdrive".into(), r"C:\Users\Alex\CloudStream - gdrive".into()),
+    ];
     st.live_read_mb_s = 1.4;
     st.live_write_mb_s = 0.6;
     st.latest_thermal = Some(SsdThermalReading {
@@ -389,6 +470,53 @@ pub fn launch_gui(
     } else {
         detect_rclone_version(&snap.config.rclone.binary_path)
     };
+    let prereq = if demo_mode {
+        PrereqStatus {
+            rclone_installed: true,
+            rclone_path: r"C:\Users\Alex\AppData\Local\CloudStream\bin\rclone.exe".into(),
+            rclone_version: "rclone v1.73.5".into(),
+            mount_engine_name: "WinFsp".into(),
+            mount_driver_installed: true,
+            thermal_helper_active: true,
+            available_drive_letters: vec!["M:".into(), "N:".into(), "P:".into(), "Q:".into()],
+        }
+    } else {
+        setup::check_prerequisites(&snap.config.rclone.binary_path)
+    };
+    let detected_remotes = if demo_mode {
+        vec![
+            DetectedRemote {
+                name: "onedrive".into(),
+                remote_type: "onedrive".into(),
+                source: "file".into(),
+                description: "Personal OneDrive".into(),
+            },
+            DetectedRemote {
+                name: "gdrive".into(),
+                remote_type: "drive".into(),
+                source: "file".into(),
+                description: "Google Drive".into(),
+            },
+        ]
+    } else if prereq.rclone_installed {
+        setup::list_remotes(&prereq.rclone_path, &snap.config.rclone.config_path)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut remote_test_status = BTreeMap::new();
+    if demo_mode {
+        remote_test_status.insert(
+            "onedrive".into(),
+            (true, "Connected · 443.8 GB / 1.12 TB used (39%)".into()),
+        );
+        remote_test_status.insert(
+            "gdrive".into(),
+            (true, "Connected · 18.4 GB / 100.0 GB used (18%)".into()),
+        );
+    }
+    let init_remotes_draft = snap.config.remotes.clone();
+    let needs_first_run_setup = !demo_mode && (!prereq.rclone_installed || detected_remotes.is_empty());
     let init_theme = match theme_override.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("light") => ThemePreference::Light,
         Some("dark") => ThemePreference::Dark,
@@ -398,6 +526,12 @@ pub fn launch_gui(
     let init_smart = snap.config.smart_sync.clone();
     let init_tiers = snap.config.bisync.tiers.clone();
     let init_settings = snap.config.clone();
+    let init_new_remote = snap
+        .config
+        .remotes
+        .first()
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "*".into());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -435,13 +569,21 @@ pub fn launch_gui(
                 .map(|s| s.to_ascii_lowercase())
                 .as_deref()
             {
+                Some("setup") | Some("accounts") | Some("wizard") => Tab::SetupAccounts,
                 Some("telemetry") => Tab::Telemetry,
                 Some("smart") | Some("smartsync") => Tab::SmartSync,
                 Some("perf") | Some("thermal") => Tab::PerformanceThermal,
                 Some("settings") => Tab::Settings,
                 Some("logs") => Tab::Logs,
                 Some("about") => Tab::About,
-                _ => Tab::Dashboard,
+                Some(_) => Tab::Dashboard,
+                None => {
+                    if needs_first_run_setup {
+                        Tab::SetupAccounts
+                    } else {
+                        Tab::Dashboard
+                    }
+                }
             };
             let (display_cfg_path, display_logs_dir) = if demo_mode {
                 (
@@ -467,10 +609,38 @@ pub fn launch_gui(
                 tab: initial_tab,
                 theme_pref: init_theme,
                 applied_dark: Some(is_dark),
+                setup_ui: SetupUiState {
+                    demo_mode,
+                    prereq,
+                    detected_remotes,
+                    all_providers: Vec::new(),
+                    remotes_draft: init_remotes_draft,
+                    remotes_dirty: false,
+                    remote_test_status,
+                    editing_remote: None,
+                    edit_kv_draft: BTreeMap::new(),
+                    confirm_delete_remote: None,
+                    bg_rx: None,
+                    bg_busy_label: None,
+                    bg_cancel_pid: Arc::new(Mutex::new(None)),
+                    add_remote_name: "gdrive".into(),
+                    add_provider_type: "drive".into(),
+                    add_provider_label: "Google Drive".into(),
+                    provider_search: String::new(),
+                    wizard_active: false,
+                    wizard_is_reconnect: false,
+                    wizard_remote_name: String::new(),
+                    wizard_provider_type: String::new(),
+                    wizard_provider_label: String::new(),
+                    wizard_prompt: None,
+                    wizard_answer: String::new(),
+                },
                 new_folder_input: String::new(),
                 new_folder_tier: 0,
+                new_folder_remote: init_new_remote,
                 folder_search: String::new(),
                 tier_filter: TierFilter::All,
+                remote_filter: "all".into(),
                 smart_draft: init_smart,
                 smart_dirty: false,
                 fixed_tiers_draft: init_tiers,
@@ -667,6 +837,12 @@ impl CloudStreamGui {
 
 impl eframe::App for CloudStreamGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Poll async setup/wizard events and repaint quickly while an install/OAuth step is active
+        self.poll_setup_events();
+        if self.setup_ui.bg_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
         // Refresh live state from headless daemon every 2 seconds while window is open.
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh_from_daemon();
@@ -715,6 +891,7 @@ impl eframe::App for CloudStreamGui {
 
                 let nav_items = [
                     (Tab::Dashboard, "Overview"),
+                    (Tab::SetupAccounts, "Setup & Accounts"),
                     (Tab::Telemetry, "Temp & Throughput"),
                     (Tab::SmartSync, "Smart Sync & Folders"),
                     (Tab::PerformanceThermal, "Speed & Thermal Guard"),
@@ -726,7 +903,7 @@ impl eframe::App for CloudStreamGui {
                     if draw_nav_item(ui, t, label, self.tab == t, &p) {
                         self.tab = t;
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(1.5);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -889,6 +1066,7 @@ impl eframe::App for CloudStreamGui {
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     Tab::Dashboard => self.render_dashboard(ui, &p),
+                    Tab::SetupAccounts => self.render_setup_accounts(ui, &p),
                     Tab::Telemetry => self.render_telemetry(ui, &p),
                     Tab::SmartSync => self.render_smart_sync(ui, &p),
                     Tab::PerformanceThermal => self.render_perf_thermal(ui, &p),
@@ -913,6 +1091,9 @@ impl CloudStreamGui {
                 }
                 if !self.settings_dirty {
                     self.settings_draft = s.config.clone();
+                }
+                if !self.setup_ui.remotes_dirty && !self.setup_ui.demo_mode {
+                    self.setup_ui.remotes_draft = s.config.remotes.clone();
                 }
                 self.snap = s;
                 self.daemon_connected = true;
@@ -949,6 +1130,41 @@ impl CloudStreamGui {
 
         let st = self.snap.state.clone();
         let cfg = self.snap.config.clone();
+
+        // Friendly first-run callout banner when rclone or accounts are not set up yet
+        if !self.setup_ui.demo_mode
+            && (!self.setup_ui.prereq.rclone_installed || self.setup_ui.detected_remotes.is_empty())
+        {
+            egui::Frame::none()
+                .fill(p.bg_toast)
+                .stroke(Stroke::new(1.2_f32, p.accent_cyan))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Finish Quick Setup to Connect Your Cloud")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            let msg = if !self.setup_ui.prereq.rclone_installed {
+                                "Step 1: Install rclone with one click, then connect OneDrive, Google Drive, Dropbox, or any cloud account."
+                            } else {
+                                "Step 2: Connect your first cloud account (browser sign-in — no terminal needed)."
+                            };
+                            ui.label(RichText::new(msg).size(12.0).color(p.text_muted));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if cta_button(ui, "Complete Setup >", p.accent_cyan, true, p).clicked() {
+                                self.tab = Tab::SetupAccounts;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(12.0);
+        }
 
         // Top Row: SSD Thermal Health + Sync Controls
         ui.columns(2, |cols| {
@@ -1110,6 +1326,12 @@ impl CloudStreamGui {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Cloud Engines & Quick Access").size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if cfg.remotes.len() > 1 {
+                        if ui.small_button("Manage Accounts ↗").clicked() {
+                            self.tab = Tab::SetupAccounts;
+                        }
+                        ui.add_space(10.0);
+                    }
                     let rcd_col = if st.rcd_online { p.accent_emerald } else { p.accent_coral };
                     let rcd_txt = if st.rcd_online { "Online" } else { "Offline" };
                     let resp = ui
@@ -1131,85 +1353,1190 @@ impl CloudStreamGui {
             ui.separator();
             ui.add_space(10.0);
 
-            ui.columns(3, |cols| {
-                let engine = winfsp::mount_engine_name();
-                // Column 1: WinFsp / Native Virtual Drive
-                cols[0].vertical(|ui| {
-                    let (dot_col, state_lbl) = if st.winfsp_mounted {
-                        (p.accent_emerald, "Online")
-                    } else if cfg.winfsp.enabled {
-                        (p.accent_amber, "Standby")
-                    } else {
-                        (p.text_muted, "Disabled")
-                    };
-                    status_dot_label(ui, dot_col, &format!("{} Drive", engine), state_lbl, p);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  Cache cap {}",
-                            cfg.winfsp.drive_letter, cfg.winfsp.vfs_cache_max_size
-                        ))
-                        .size(12.0)
-                        .color(p.text_muted),
-                    )
-                    .on_hover_text("On-demand virtual drive backed by rclone VFS cache. Change cache cap anytime in Settings.");
-                    ui.add_space(10.0);
-                    let open_lbl = format!("Open {} Drive", cfg.winfsp.drive_letter);
-                    if cta_button(ui, &open_lbl, p.accent_cyan, st.winfsp_mounted, p).clicked() {
-                        open_path_in_shell(&format_mount_open_path(&cfg.winfsp.drive_letter));
-                    }
-                });
-
-                // Column 2: CFAPI Sync Root (Windows) / Native OS Mount Note (Linux/macOS)
-                cols[1].vertical(|ui| {
-                    if cfg!(windows) {
-                        let (dot_col, state_lbl) = if st.cfapi_connected {
+            let engine = winfsp::mount_engine_name();
+            if cfg.remotes.len() <= 1 {
+                ui.columns(3, |cols| {
+                    cols[0].vertical(|ui| {
+                        let (dot_col, state_lbl) = if st.winfsp_mounted {
                             (p.accent_emerald, "Online")
-                        } else if cfg.cfapi.enabled {
+                        } else if cfg.winfsp.enabled {
                             (p.accent_amber, "Standby")
                         } else {
                             (p.text_muted, "Disabled")
                         };
-                        status_dot_label(ui, dot_col, "CFAPI Sync Root", state_lbl, p);
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&cfg.cfapi.sync_root_path).size(11.5).color(p.text_muted))
-                            .on_hover_text("Optional native Windows Explorer placeholder folder with per-file Pin / Unpin.");
-                        ui.add_space(10.0);
-                        if cta_button(ui, "Open CFAPI Folder", p.accent_cyan, st.cfapi_connected, p).clicked() {
-                            open_path_in_shell(&cfg.cfapi.sync_root_path);
-                        }
-                    } else {
-                        status_dot_label(ui, p.accent_cyan, "Native OS Mount", "Active", p);
+                        status_dot_label(ui, dot_col, &format!("{} Drive", engine), state_lbl, p);
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("On-demand streaming runs directly via native FUSE/NFS mount.")
-                                .size(11.5)
-                                .color(p.text_muted),
-                        );
-                    }
-                });
+                            RichText::new(format!(
+                                "{}  ·  Cache cap {}",
+                                cfg.winfsp.drive_letter, cfg.winfsp.vfs_cache_max_size
+                            ))
+                            .size(12.0)
+                            .color(p.text_muted),
+                        )
+                        .on_hover_text("On-demand virtual drive backed by rclone VFS cache. Change cache cap anytime in Settings.");
+                        ui.add_space(10.0);
+                        let open_lbl = format!("Open {} Drive", cfg.winfsp.drive_letter);
+                        if cta_button(ui, &open_lbl, p.accent_cyan, st.winfsp_mounted, p).clicked() {
+                            open_path_in_shell(&format_mount_open_path(&cfg.winfsp.drive_letter));
+                        }
+                    });
 
-                // Column 3: Offline Sync Folder
-                cols[2].vertical(|ui| {
-                    let (dot_col, state_lbl) = if !cfg.bisync.enabled {
-                        (p.text_muted, "Disabled")
-                    } else if st.pause_status_text().is_some() {
-                        (p.accent_amber, "Paused")
-                    } else if st.rcd_online {
-                        (p.accent_emerald, "Active")
-                    } else {
-                        (p.accent_amber, "Standby")
-                    };
-                    status_dot_label(ui, dot_col, "Offline Sync", state_lbl, p);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&cfg.bisync.offline_root).size(11.5).color(p.text_muted))
-                        .on_hover_text("Always-available local mirror synced bidirectionally via Smart Sync / Scheduled Sync tiers.");
-                    ui.add_space(10.0);
-                    if cta_button(ui, "Open Offline Folder", p.accent_emerald, cfg.bisync.enabled, p).clicked() {
-                        open_path_in_shell(&cfg.bisync.offline_root);
+                    cols[1].vertical(|ui| {
+                        if cfg!(windows) {
+                            let (dot_col, state_lbl) = if st.cfapi_connected {
+                                (p.accent_emerald, "Online")
+                            } else if cfg.cfapi.enabled {
+                                (p.accent_amber, "Standby")
+                            } else {
+                                (p.text_muted, "Disabled")
+                            };
+                            status_dot_label(ui, dot_col, "CFAPI Sync Root", state_lbl, p);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(&cfg.cfapi.sync_root_path).size(11.5).color(p.text_muted))
+                                .on_hover_text("Optional native Windows Explorer placeholder folder with per-file Pin / Unpin.");
+                            ui.add_space(10.0);
+                            if cta_button(ui, "Open CFAPI Folder", p.accent_cyan, st.cfapi_connected, p).clicked() {
+                                open_path_in_shell(&cfg.cfapi.sync_root_path);
+                            }
+                        } else {
+                            status_dot_label(ui, p.accent_cyan, "Native OS Mount", "Active", p);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("On-demand streaming runs directly via native FUSE/NFS mount.")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                    });
+
+                    cols[2].vertical(|ui| {
+                        let (dot_col, state_lbl) = if !cfg.bisync.enabled {
+                            (p.text_muted, "Disabled")
+                        } else if st.pause_status_text().is_some() {
+                            (p.accent_amber, "Paused")
+                        } else if st.rcd_online {
+                            (p.accent_emerald, "Active")
+                        } else {
+                            (p.accent_amber, "Standby")
+                        };
+                        status_dot_label(ui, dot_col, "Offline Sync", state_lbl, p);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&cfg.bisync.offline_root).size(11.5).color(p.text_muted))
+                            .on_hover_text("Always-available local mirror synced bidirectionally via Smart Sync / Scheduled Sync tiers.");
+                        ui.add_space(10.0);
+                        if cta_button(ui, "Open Offline Folder", p.accent_emerald, cfg.bisync.enabled, p).clicked() {
+                            open_path_in_shell(&cfg.bisync.offline_root);
+                        }
+                    });
+                });
+            } else {
+                // Multi-remote clean 2-column grid showing every account's live Drive, CFAPI & Offline quick openers
+                for pair in cfg.remotes.chunks(2) {
+                    ui.columns(2, |cols| {
+                        for (c_idx, rem) in pair.iter().enumerate() {
+                            let is_mounted = st
+                                .active_mounts
+                                .iter()
+                                .any(|(n, _)| n.eq_ignore_ascii_case(&rem.name));
+                            let is_cfapi = st
+                                .active_cfapi_roots
+                                .iter()
+                                .any(|(n, _)| n.eq_ignore_ascii_case(&rem.name));
+                            egui::Frame::none()
+                                .fill(p.bg_chart)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(egui::Margin::same(11.0))
+                                .show(&mut cols[c_idx], |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&rem.name).size(14.0).strong().color(p.text_primary));
+                                        if rem.mount_enabled {
+                                            let col = if is_mounted { p.accent_emerald } else { p.accent_amber };
+                                            pill(ui, &format!("{} {}", engine, rem.mount_target), col, p.is_dark);
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if rem.mount_enabled && !rem.mount_target.trim().is_empty() {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(format!("Open {}", rem.mount_target))
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(p.text_on_accent),
+                                                    )
+                                                    .fill(p.accent_cyan),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                open_path_in_shell(&format_mount_open_path(&rem.mount_target));
+                                            }
+                                        }
+                                        if cfg!(windows) && rem.cfapi_enabled && !rem.cfapi_sync_root.trim().is_empty() {
+                                            let lbl = if is_cfapi { "CFAPI Folder" } else { "CFAPI (Standby)" };
+                                            if ui.button(lbl).on_hover_text(&rem.cfapi_sync_root).clicked() {
+                                                open_path_in_shell(&rem.cfapi_sync_root);
+                                            }
+                                        }
+                                        if rem.sync_enabled && !rem.offline_root.trim().is_empty() {
+                                            if ui.button("Offline Folder").on_hover_text(&rem.offline_root).clicked() {
+                                                open_path_in_shell(&rem.offline_root);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        });
+    }
+
+    fn poll_setup_events(&mut self) {
+        let mut events = Vec::new();
+        let mut clear_rx = false;
+        if let Some(ref rx) = self.setup_ui.bg_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                SetupBgEvent::Progress(msg) => {
+                    self.setup_ui.bg_busy_label = Some(msg);
+                }
+                SetupBgEvent::RcloneInstalled(res) => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match res {
+                        Ok((path, ver)) => {
+                            let p_str = path.to_string_lossy().into_owned();
+                            self.rclone_version = ver.clone();
+                            self.setup_ui.prereq.rclone_installed = true;
+                            self.setup_ui.prereq.rclone_path = p_str.clone();
+                            self.setup_ui.prereq.rclone_version = ver.clone();
+                            self.toast_msg = Some(format!("Installed {} cleanly (no admin needed)!", ver));
+                            self.dispatch(
+                                UiAction::SetRcloneBinaryAndReload {
+                                    binary_path: p_str,
+                                    config_path: None,
+                                },
+                                false,
+                            );
+                            self.refresh_setup_discovery();
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("rclone install failed: {}", e));
+                        }
+                    }
+                }
+                SetupBgEvent::MountDriverInstalled(res) => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match res {
+                        Ok(msg) => {
+                            self.setup_ui.prereq.mount_driver_installed = winfsp::is_winfsp_installed();
+                            self.toast_msg = Some(msg);
+                            self.dispatch(UiAction::ReloadEngines, false);
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Mount driver install note: {}", e));
+                        }
+                    }
+                }
+                SetupBgEvent::ThermalHelperInstalled(res) => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match res {
+                        Ok(msg) => {
+                            self.setup_ui.prereq.thermal_helper_active = setup::check_thermal_helper_active();
+                            self.toast_msg = Some(msg);
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Thermal helper note: {}", e));
+                        }
+                    }
+                }
+                SetupBgEvent::TestRemoteDone { name, result } => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match result {
+                        Ok(msg) => {
+                            self.setup_ui.remote_test_status.insert(name, (true, msg));
+                        }
+                        Err(e) => {
+                            self.setup_ui.remote_test_status.insert(name, (false, e));
+                        }
+                    }
+                }
+                SetupBgEvent::ProvidersLoaded(res) => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match res {
+                        Ok(list) => {
+                            self.setup_ui.all_providers = list;
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Could not load provider catalog: {}", e));
+                        }
+                    }
+                }
+                SetupBgEvent::EditOptionsLoaded { name, result } => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match result {
+                        Ok(kvs) => {
+                            self.setup_ui.editing_remote = Some(name);
+                            self.setup_ui.edit_kv_draft = kvs;
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Failed reading remote options: {}", e));
+                        }
+                    }
+                }
+                SetupBgEvent::EditOptionsSaved { name, result } => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match result {
+                        Ok(()) => {
+                            self.setup_ui.editing_remote = None;
+                            self.toast_msg = Some(format!("Updated '{}' options & reloading engines!", name));
+                            self.dispatch(UiAction::ReloadEngines, false);
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Failed updating '{}': {}", name, e));
+                        }
+                    }
+                }
+                SetupBgEvent::DeleteRemoteDone { name, result } => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match result {
+                        Ok(()) => {
+                            self.setup_ui.remotes_draft.retain(|r| !r.name.eq_ignore_ascii_case(&name));
+                            self.setup_ui.remote_test_status.remove(&name);
+                            self.setup_ui.confirm_delete_remote = None;
+                            self.setup_ui.remotes_dirty = false;
+                            let draft = self.setup_ui.remotes_draft.clone();
+                            self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
+                            self.refresh_setup_discovery();
+                            self.toast_msg = Some(format!("Removed account '{}' from rclone.conf (cloud files untouched).", name));
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Failed removing '{}': {}", name, e));
+                        }
+                    }
+                }
+                SetupBgEvent::WizardStep(res) => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match res {
+                        Ok(prompt) => {
+                            if prompt.state.trim().is_empty() {
+                                let rem_name = self.setup_ui.wizard_remote_name.clone();
+                                let was_reconnect = self.setup_ui.wizard_is_reconnect;
+                                self.setup_ui.wizard_active = false;
+                                self.setup_ui.wizard_prompt = None;
+                                self.setup_ui.wizard_answer.clear();
+                                self.refresh_setup_discovery();
+                                self.ensure_remote_profile_exists(&rem_name);
+                                let draft = self.setup_ui.remotes_draft.clone();
+                                self.setup_ui.remotes_dirty = false;
+                                self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
+                                self.toast_msg = Some(if was_reconnect {
+                                    format!("Reconnected '{}' successfully!", rem_name)
+                                } else {
+                                    format!("Connected '{}'! Virtual drive & sync settings ready.", rem_name)
+                                });
+                            } else {
+                                let default_ans = prompt
+                                    .option
+                                    .as_ref()
+                                    .map(|o| o.default_as_string())
+                                    .unwrap_or_default();
+                                self.setup_ui.wizard_answer = default_ans;
+                                self.setup_ui.wizard_prompt = Some(prompt);
+                            }
+                        }
+                        Err(e) => {
+                            self.toast_msg = Some(format!("Setup wizard step failed: {}", e));
+                        }
+                    }
+                }
+            }
+        }
+        if clear_rx {
+            self.setup_ui.bg_rx = None;
+        }
+    }
+
+    fn refresh_setup_discovery(&mut self) {
+        if self.setup_ui.demo_mode {
+            return;
+        }
+        let configured_bin = self.snap.config.rclone.binary_path.clone();
+        self.setup_ui.prereq = setup::check_prerequisites(&configured_bin);
+        if self.setup_ui.prereq.rclone_installed {
+            self.rclone_version = self.setup_ui.prereq.rclone_version.clone();
+            self.setup_ui.detected_remotes = setup::list_remotes(
+                &self.setup_ui.prereq.rclone_path,
+                &self.snap.config.rclone.config_path,
+            )
+            .unwrap_or_default();
+            for d in &self.setup_ui.detected_remotes {
+                if !self
+                    .setup_ui
+                    .remotes_draft
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&d.name))
+                {
+                    let used: Vec<String> = self
+                        .setup_ui
+                        .remotes_draft
+                        .iter()
+                        .map(|r| r.mount_target.clone())
+                        .collect();
+                    let next_drive = setup::suggest_next_drive_letter(&used);
+                    let is_first = self.setup_ui.remotes_draft.is_empty();
+                    let base_off = self.snap.config.bisync.offline_root.trim_end_matches(&['\\', '/'][..]);
+                    let base_cf = self.snap.config.cfapi.sync_root_path.trim_end_matches(&['\\', '/'][..]);
+                    self.setup_ui.remotes_draft.push(RemoteProfile {
+                        name: d.name.clone(),
+                        sync_enabled: true,
+                        mount_enabled: self.setup_ui.prereq.mount_driver_installed,
+                        mount_target: next_drive,
+                        volume_name: if is_first {
+                            "CloudStream".into()
+                        } else {
+                            format!("CloudStream - {}", d.name)
+                        },
+                        cfapi_enabled: cfg!(windows) && is_first,
+                        cfapi_sync_root: if is_first {
+                            base_cf.to_string()
+                        } else {
+                            format!("{} - {}", base_cf, sanitize_segment(&d.name))
+                        },
+                        offline_root: if is_first {
+                            base_off.to_string()
+                        } else {
+                            format!("{}_{}", base_off, sanitize_segment(&d.name))
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    fn ensure_remote_profile_exists(&mut self, name: &str) {
+        if self
+            .setup_ui
+            .remotes_draft
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        let used: Vec<String> = self
+            .setup_ui
+            .remotes_draft
+            .iter()
+            .map(|r| r.mount_target.clone())
+            .collect();
+        let next_drive = setup::suggest_next_drive_letter(&used);
+        let is_first = self.setup_ui.remotes_draft.is_empty();
+        let base_off = self.snap.config.bisync.offline_root.trim_end_matches(&['\\', '/'][..]);
+        let base_cf = self.snap.config.cfapi.sync_root_path.trim_end_matches(&['\\', '/'][..]);
+        self.setup_ui.remotes_draft.push(RemoteProfile {
+            name: name.to_string(),
+            sync_enabled: true,
+            mount_enabled: self.setup_ui.prereq.mount_driver_installed,
+            mount_target: next_drive,
+            volume_name: if is_first {
+                "CloudStream".into()
+            } else {
+                format!("CloudStream - {}", name)
+            },
+            cfapi_enabled: cfg!(windows) && is_first,
+            cfapi_sync_root: if is_first {
+                base_cf.to_string()
+            } else {
+                format!("{} - {}", base_cf, sanitize_segment(name))
+            },
+            offline_root: if is_first {
+                base_off.to_string()
+            } else {
+                format!("{}_{}", base_off, sanitize_segment(name))
+            },
+        });
+    }
+
+    fn render_setup_accounts(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Setup & Cloud Accounts").size(22.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh").clicked() {
+                    self.refresh_setup_discovery();
+                }
+            });
+        });
+        ui.label(
+            RichText::new("Install prerequisites with one click, connect multiple cloud accounts without a terminal, and enable on-demand streaming everywhere.")
+                .size(12.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(10.0);
+
+        // Active background task banner (with Cancel button during browser OAuth!)
+        if let Some(busy) = self.setup_ui.bg_busy_label.clone() {
+            egui::Frame::none()
+                .fill(p.bg_toast)
+                .stroke(Stroke::new(1.2_f32, p.accent_cyan))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(&busy).size(12.5).strong().color(p.accent_cyan));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.setup_ui.wizard_active && ui.button("Cancel").clicked() {
+                                setup::cancel_active_wizard(&self.setup_ui.bg_cancel_pid);
+                                self.setup_ui.bg_busy_label = None;
+                                self.setup_ui.bg_rx = None;
+                                self.setup_ui.wizard_active = false;
+                                self.setup_ui.wizard_prompt = None;
+                                self.toast_msg = Some("Cancelled account setup wizard.".into());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+        }
+
+        let is_busy = self.setup_ui.bg_rx.is_some();
+
+        // STEP 1: Prerequisites (1-Click Install)
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                pill(ui, "Step 1", p.accent_cyan, p.is_dark);
+                ui.label(RichText::new("Prerequisites (Auto-Detect & 1-Click Install)").size(15.0).strong());
+            });
+            ui.add_space(10.0);
+
+            let num_cols = if cfg!(windows) { 3 } else { 2 };
+            ui.columns(num_cols, |cols| {
+                // rclone Engine
+                egui::Frame::none()
+                    .fill(p.bg_chart)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(11.0))
+                    .show(&mut cols[0], |ui| {
+                        let ok = self.setup_ui.prereq.rclone_installed;
+                        status_dot_label(
+                            ui,
+                            if ok { p.accent_emerald } else { p.accent_coral },
+                            "rclone Cloud Engine",
+                            if ok { "Installed" } else { "Missing" },
+                            p,
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if ok {
+                                format!("{} (no pre-installs needed)", self.setup_ui.prereq.rclone_version)
+                            } else {
+                                "Direct HTTPS download from rclone.org (SHA-256 verified, zero admin).".into()
+                            })
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !ok {
+                                if ui
+                                    .add_enabled(
+                                        !is_busy,
+                                        egui::Button::new(
+                                            RichText::new("Install rclone (1-Click)")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.text_on_accent),
+                                        )
+                                        .fill(p.accent_cyan),
+                                    )
+                                    .clicked()
+                                {
+                                    let (tx, rx) = channel();
+                                    self.setup_ui.bg_rx = Some(rx);
+                                    self.setup_ui.bg_busy_label = Some("Starting official rclone download...".into());
+                                    std::thread::spawn(move || {
+                                        let res = setup::install_rclone_portable(|m| {
+                                            let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
+                                        })
+                                        .map_err(|e| e.to_string());
+                                        let _ = tx.send(SetupBgEvent::RcloneInstalled(res));
+                                    });
+                                }
+                            } else if ui.add_enabled(!is_busy, egui::Button::new("Update rclone").small()).clicked() {
+                                let (tx, rx) = channel();
+                                self.setup_ui.bg_rx = Some(rx);
+                                self.setup_ui.bg_busy_label = Some("Checking latest official rclone...".into());
+                                std::thread::spawn(move || {
+                                    let res = setup::install_rclone_portable(|m| {
+                                        let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
+                                    })
+                                    .map_err(|e| e.to_string());
+                                    let _ = tx.send(SetupBgEvent::RcloneInstalled(res));
+                                });
+                            }
+                            if ui.small_button("Auto-Detect").clicked() {
+                                self.refresh_setup_discovery();
+                                if self.setup_ui.prereq.rclone_installed {
+                                    let bp = self.setup_ui.prereq.rclone_path.clone();
+                                    self.dispatch(
+                                        UiAction::SetRcloneBinaryAndReload {
+                                            binary_path: bp,
+                                            config_path: None,
+                                        },
+                                        true,
+                                    );
+                                }
+                            }
+                        });
+                    });
+
+                // WinFsp / FUSE3 / macOS NFS
+                egui::Frame::none()
+                    .fill(p.bg_chart)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(11.0))
+                    .show(&mut cols[1], |ui| {
+                        let eng = self.setup_ui.prereq.mount_engine_name.clone();
+                        let ok = self.setup_ui.prereq.mount_driver_installed;
+                        status_dot_label(
+                            ui,
+                            if ok { p.accent_emerald } else { p.accent_amber },
+                            &format!("{} Drive Driver", eng),
+                            if ok { "Ready" } else { "Optional" },
+                            p,
+                        );
+                        ui.add_space(4.0);
+                        let desc = if cfg!(windows) {
+                            if ok {
+                                "Virtual drives (O:, G:, ...) ready with zero indexing bloat."
+                            } else {
+                                "Downloads official signed WinFsp MSI directly (no winget needed)."
+                            }
+                        } else if cfg!(target_os = "macos") {
+                            "Built-in macOS NFS mount works out of the box (no Homebrew needed)."
+                        } else if ok {
+                            "Kernel FUSE3 is available for rootless cloud mounts."
+                        } else {
+                            "Installs fuse3 directly via system package manager."
+                        };
+                        ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
+                        ui.add_space(8.0);
+                        if !ok {
+                            if ui
+                                .add_enabled(
+                                    !is_busy,
+                                    egui::Button::new(
+                                        RichText::new(format!("Install {} (1-Click)", eng))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(p.text_on_accent),
+                                    )
+                                    .fill(p.accent_cyan),
+                                )
+                                .clicked()
+                            {
+                                let (tx, rx) = channel();
+                                self.setup_ui.bg_rx = Some(rx);
+                                self.setup_ui.bg_busy_label = Some(format!("Installing {}...", eng));
+                                std::thread::spawn(move || {
+                                    let res = setup::install_mount_driver(|m| {
+                                        let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
+                                    })
+                                    .map_err(|e| e.to_string());
+                                    let _ = tx.send(SetupBgEvent::MountDriverInstalled(res));
+                                });
+                            }
+                        } else {
+                            ui.label(RichText::new("Ready for virtual drives").size(11.5).strong().color(p.accent_emerald));
+                        }
+                    });
+
+                // Windows 1-Click Live SSD Sensor Helper (Zero PowerShell copy-paste!)
+                #[cfg(windows)]
+                egui::Frame::none()
+                    .fill(p.bg_chart)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(11.0))
+                    .show(&mut cols[2], |ui| {
+                        let ok = self.setup_ui.prereq.thermal_helper_active;
+                        status_dot_label(
+                            ui,
+                            if ok { p.accent_emerald } else { p.accent_amber },
+                            "SSD Sensor Helper",
+                            if ok { "Active" } else { "Optional" },
+                            p,
+                        );
+                        ui.add_space(4.0);
+                        let desc = if ok {
+                            "Live NVMe/SATA temps & I/O active for Thermal Guard."
+                        } else {
+                            "Enables live SSD temps & auto-throttling with 1 click (no scripts)."
+                        };
+                        ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
+                        ui.add_space(8.0);
+                        if !ok {
+                            if ui
+                                .add_enabled(
+                                    !is_busy,
+                                    egui::Button::new(
+                                        RichText::new("Enable Helper (1-Click)")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(p.text_on_accent),
+                                    )
+                                    .fill(p.accent_cyan),
+                                )
+                                .clicked()
+                            {
+                                let cfg_p = self.cfg_path.clone();
+                                let (tx, rx) = channel();
+                                self.setup_ui.bg_rx = Some(rx);
+                                self.setup_ui.bg_busy_label = Some("Approve UAC prompt to enable SSD Sensor Helper...".into());
+                                std::thread::spawn(move || {
+                                    let res = setup::trigger_elevated_thermal_helper_install(&cfg_p)
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(SetupBgEvent::ThermalHelperInstalled(res));
+                                });
+                            }
+                        } else {
+                            ui.label(RichText::new("Live NVMe/SATA ready").size(11.5).strong().color(p.accent_emerald));
+                        }
+                    });
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // STEP 2: Connected Cloud Accounts & Per-Account On-Demand Streaming
+        let rclone_bin = self.setup_ui.prereq.rclone_path.clone();
+        let rclone_conf = self.snap.config.rclone.config_path.clone();
+        let avail_drives = self.setup_ui.prereq.available_drive_letters.clone();
+        let active_mounts = self.snap.state.active_mounts.clone();
+        let active_cfapi = self.snap.state.active_cfapi_roots.clone();
+        let eng_name = self.setup_ui.prereq.mount_engine_name.clone();
+
+        let mut req_test: Option<String> = None;
+        let mut req_reconnect: Option<(String, String)> = None;
+        let mut req_edit_load: Option<String> = None;
+        let mut req_delete: Option<String> = None;
+        let mut req_promote: Option<usize> = None;
+        let mut req_save_remotes = false;
+
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                pill(ui, "Step 2", p.accent_emerald, p.is_dark);
+                ui.label(
+                    RichText::new(format!(
+                        "Connected Cloud Accounts & Streaming ({})",
+                        self.setup_ui.detected_remotes.len()
+                    ))
+                    .size(15.0)
+                    .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if self.setup_ui.remotes_dirty {
+                                    "Save & Reload Drives *"
+                                } else {
+                                    "Apply Streaming Changes"
+                                })
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_on_accent),
+                            )
+                            .fill(if self.setup_ui.remotes_dirty {
+                                p.accent_cyan
+                            } else {
+                                p.accent_emerald
+                            }),
+                        )
+                        .clicked()
+                    {
+                        req_save_remotes = true;
                     }
                 });
             });
+            ui.add_space(8.0);
+
+            if self.setup_ui.detected_remotes.is_empty() {
+                ui.label(
+                    RichText::new("No cloud accounts connected yet. Use Step 3 below to sign in to OneDrive, Google Drive, Dropbox, or any other provider.")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+            } else {
+                for (d_idx, d) in self.setup_ui.detected_remotes.iter().enumerate() {
+                    let prof_idx = self
+                        .setup_ui
+                        .remotes_draft
+                        .iter()
+                        .position(|r| r.name.eq_ignore_ascii_case(&d.name));
+                    let is_primary = prof_idx == Some(0);
+                    let is_mounted = active_mounts
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(&d.name));
+                    let is_cfapi = active_cfapi
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(&d.name));
+
+                    egui::Frame::none()
+                        .fill(p.bg_chart)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(11.0))
+                        .show(ui, |ui| {
+                            // Top row: account identity + actions (never overlaps quota!)
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&d.name).size(14.5).strong().color(p.text_primary));
+                                pill(ui, &setup::friendly_provider_name(&d.remote_type), p.accent_cyan, p.is_dark);
+                                if is_primary {
+                                    pill(ui, "Primary", p.accent_emerald, p.is_dark);
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let is_confirm = self.setup_ui.confirm_delete_remote.as_deref() == Some(d.name.as_str());
+                                    if is_confirm {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("Confirm Remove").size(11.5).color(Color32::WHITE))
+                                                    .fill(p.accent_coral),
+                                            )
+                                            .clicked()
+                                        {
+                                            req_delete = Some(d.name.clone());
+                                        }
+                                        if ui.small_button("Keep").clicked() {
+                                            self.setup_ui.confirm_delete_remote = None;
+                                        }
+                                    } else if ui.small_button("Remove").clicked() {
+                                        self.setup_ui.confirm_delete_remote = Some(d.name.clone());
+                                    }
+                                    if !is_primary {
+                                        if let Some(pidx) = prof_idx {
+                                            if ui.small_button("Set Primary").clicked() {
+                                                req_promote = Some(pidx);
+                                            }
+                                        }
+                                    }
+                                    if ui.add_enabled(!is_busy, egui::Button::new("Edit").small()).clicked() {
+                                        req_edit_load = Some(d.name.clone());
+                                    }
+                                    if ui.add_enabled(!is_busy, egui::Button::new("Reconnect").small()).clicked() {
+                                        req_reconnect = Some((d.name.clone(), d.remote_type.clone()));
+                                    }
+                                    if ui.add_enabled(!is_busy, egui::Button::new("Test & Quota").small()).clicked() {
+                                        req_test = Some(d.name.clone());
+                                    }
+                                });
+                            });
+                            if let Some((ok, ref msg)) = self.setup_ui.remote_test_status.get(&d.name) {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(11.5)
+                                        .color(if *ok { p.accent_emerald } else { p.accent_coral }),
+                                );
+                            }
+
+                            // Streaming & Offline Sync Controls per Account
+                            if let Some(pidx) = prof_idx {
+                                ui.add_space(6.0);
+                                let rem = &mut self.setup_ui.remotes_draft[pidx];
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.checkbox(&mut rem.mount_enabled, format!("Stream as {} Drive:", eng_name)).changed() {
+                                        self.setup_ui.remotes_dirty = true;
+                                    }
+                                    if cfg!(windows) {
+                                        let cur_drv = rem.mount_target.clone();
+                                        egui::ComboBox::from_id_salt(("rem_drv", d_idx))
+                                            .width(66.0)
+                                            .selected_text(if cur_drv.is_empty() { "Pick" } else { &cur_drv })
+                                            .show_ui(ui, |ui| {
+                                                if !cur_drv.is_empty() {
+                                                    ui.selectable_value(&mut rem.mount_target, cur_drv.clone(), cur_drv.clone());
+                                                }
+                                                for drv in &avail_drives {
+                                                    if ui.selectable_label(rem.mount_target.eq_ignore_ascii_case(drv), drv).clicked() {
+                                                        rem.mount_target = drv.clone();
+                                                        self.setup_ui.remotes_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                    } else if ui.add(egui::TextEdit::singleline(&mut rem.mount_target).desired_width(175.0)).changed() {
+                                        self.setup_ui.remotes_dirty = true;
+                                    }
+                                    if is_mounted {
+                                        if ui.small_button("Open").clicked() {
+                                            open_path_in_shell(&format_mount_open_path(&rem.mount_target));
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                    if cfg!(windows) {
+                                        if ui.checkbox(&mut rem.cfapi_enabled, "Explorer Placeholders (Pin/Unpin)").changed() {
+                                            self.setup_ui.remotes_dirty = true;
+                                        }
+                                        if is_cfapi && ui.small_button("Open Root").clicked() {
+                                            open_path_in_shell(&rem.cfapi_sync_root);
+                                        }
+                                        ui.add_space(10.0);
+                                    }
+                                    if ui.checkbox(&mut rem.sync_enabled, "Include in Offline Sync").changed() {
+                                        self.setup_ui.remotes_dirty = true;
+                                    }
+                                });
+                            }
+
+                            // Optional inline Edit Options drawer
+                            if self.setup_ui.editing_remote.as_deref() == Some(d.name.as_str()) {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Edit Non-Secret Backend Options (use Reconnect to change login/OAuth tokens)").size(11.5).color(p.text_muted));
+                                let mut save_edit = false;
+                                let mut close_edit = false;
+                                egui::Grid::new(("edit_rem_grid", d_idx))
+                                    .num_columns(2)
+                                    .spacing([12.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (k, v) in self.setup_ui.edit_kv_draft.iter_mut() {
+                                            ui.label(RichText::new(k).monospace().size(11.5).color(p.text_muted));
+                                            ui.add(egui::TextEdit::singleline(v).desired_width(280.0));
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Save Options").clicked() {
+                                        save_edit = true;
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        close_edit = true;
+                                    }
+                                });
+                                if close_edit {
+                                    self.setup_ui.editing_remote = None;
+                                } else if save_edit {
+                                    let bin = rclone_bin.clone();
+                                    let conf = rclone_conf.clone();
+                                    let name = d.name.clone();
+                                    let kvs = self.setup_ui.edit_kv_draft.clone();
+                                    let (tx, rx) = channel();
+                                    self.setup_ui.bg_rx = Some(rx);
+                                    self.setup_ui.bg_busy_label = Some(format!("Saving '{}' options...", name));
+                                    std::thread::spawn(move || {
+                                        let res = setup::update_remote_options(&bin, &conf, &name, &kvs)
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(SetupBgEvent::EditOptionsSaved { name, result: res });
+                                    });
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+        // Handle deferred account actions
+        if req_save_remotes {
+            self.setup_ui.remotes_dirty = false;
+            let draft = self.setup_ui.remotes_draft.clone();
+            self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, true);
+        }
+        if let Some(pidx) = req_promote {
+            let item = self.setup_ui.remotes_draft.remove(pidx);
+            self.setup_ui.remotes_draft.insert(0, item);
+            self.setup_ui.remotes_dirty = true;
+            self.toast_msg = Some("Moved account to Primary. Click 'Save & Reload Drives *' to apply.".into());
+        }
+        if let Some(name) = req_test {
+            let bin = rclone_bin.clone();
+            let conf = rclone_conf.clone();
+            let (tx, rx) = channel();
+            self.setup_ui.bg_rx = Some(rx);
+            self.setup_ui.bg_busy_label = Some(format!("Testing connection to '{}'...", name));
+            std::thread::spawn(move || {
+                let res = setup::test_remote_quota(&bin, &conf, &name).map_err(|e| e.to_string());
+                let _ = tx.send(SetupBgEvent::TestRemoteDone { name, result: res });
+            });
+        }
+        if let Some(name) = req_edit_load {
+            let bin = rclone_bin.clone();
+            let conf = rclone_conf.clone();
+            let (tx, rx) = channel();
+            self.setup_ui.bg_rx = Some(rx);
+            self.setup_ui.bg_busy_label = Some(format!("Loading '{}' options...", name));
+            std::thread::spawn(move || {
+                let res = setup::get_editable_remote_options(&bin, &conf, &name).map_err(|e| e.to_string());
+                let _ = tx.send(SetupBgEvent::EditOptionsLoaded { name, result: res });
+            });
+        }
+        if let Some(name) = req_delete {
+            let bin = rclone_bin.clone();
+            let conf = rclone_conf.clone();
+            let (tx, rx) = channel();
+            self.setup_ui.bg_rx = Some(rx);
+            self.setup_ui.bg_busy_label = Some(format!("Removing '{}'...", name));
+            std::thread::spawn(move || {
+                let res = setup::delete_remote(&bin, &conf, &name).map_err(|e| e.to_string());
+                let _ = tx.send(SetupBgEvent::DeleteRemoteDone { name, result: res });
+            });
+        }
+        if let Some((name, rtype)) = req_reconnect {
+            let bin = rclone_bin.clone();
+            let conf = rclone_conf.clone();
+            let cancel = self.setup_ui.bg_cancel_pid.clone();
+            self.setup_ui.wizard_active = true;
+            self.setup_ui.wizard_is_reconnect = true;
+            self.setup_ui.wizard_remote_name = name.clone();
+            self.setup_ui.wizard_provider_type = rtype.clone();
+            self.setup_ui.wizard_provider_label = setup::friendly_provider_name(&rtype);
+            self.setup_ui.wizard_prompt = None;
+            let (tx, rx) = channel();
+            self.setup_ui.bg_rx = Some(rx);
+            self.setup_ui.bg_busy_label = Some(format!("Opening browser to reconnect '{}'...", name));
+            std::thread::spawn(move || {
+                let res = setup::wizard_start_reconnect(&bin, &conf, &name, &cancel)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(SetupBgEvent::WizardStep(res));
+            });
+        }
+
+        ui.add_space(10.0);
+
+        // STEP 3: Add Cloud Account Guided Wizard
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                pill(ui, "Step 3", p.accent_violet, p.is_dark);
+                ui.label(RichText::new("Add a Cloud Account (Guided Browser Setup)").size(15.0).strong());
+            });
+            ui.add_space(8.0);
+
+            if !self.setup_ui.prereq.rclone_installed {
+                ui.label(RichText::new("Complete Step 1 (Install rclone) first to add cloud accounts.").size(12.5).color(p.text_muted));
+                return;
+            }
+
+            if self.setup_ui.wizard_active {
+                if let Some(prompt) = self.setup_ui.wizard_prompt.clone() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Configuring '{}' ({})",
+                            self.setup_ui.wizard_remote_name, self.setup_ui.wizard_provider_label
+                        ))
+                        .size(13.5)
+                        .strong()
+                        .color(p.accent_cyan),
+                    );
+                    if !prompt.error.trim().is_empty() {
+                        ui.label(RichText::new(&prompt.error).size(12.0).color(p.accent_coral));
+                    }
+                    if let Some(ref opt) = prompt.option {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&opt.name).monospace().size(12.5).strong());
+                        if !opt.help.trim().is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&opt.help).size(11.5).color(p.text_muted)).wrap());
+                        }
+                        ui.add_space(6.0);
+                        if opt.opt_type.eq_ignore_ascii_case("bool") {
+                            ui.horizontal(|ui| {
+                                if mode_toggle_button(ui, "Yes", self.setup_ui.wizard_answer == "true", p).clicked() {
+                                    self.setup_ui.wizard_answer = "true".into();
+                                }
+                                if mode_toggle_button(ui, "No", self.setup_ui.wizard_answer == "false", p).clicked() {
+                                    self.setup_ui.wizard_answer = "false".into();
+                                }
+                            });
+                        } else if let Some(ref examples) = opt.examples {
+                            if !examples.is_empty() {
+                                for ex in examples.iter().take(12) {
+                                    let is_sel = self.setup_ui.wizard_answer == ex.value;
+                                    let lbl = if ex.help.is_empty() {
+                                        ex.value.clone()
+                                    } else {
+                                        format!("{}  —  {}", ex.value, ex.help)
+                                    };
+                                    if ui.radio(is_sel, lbl).clicked() {
+                                        self.setup_ui.wizard_answer = ex.value.clone();
+                                    }
+                                }
+                                if !opt.exclusive {
+                                    ui.add(egui::TextEdit::singleline(&mut self.setup_ui.wizard_answer).hint_text("Or enter custom value").desired_width(300.0));
+                                }
+                            } else {
+                                ui.add(egui::TextEdit::singleline(&mut self.setup_ui.wizard_answer).password(opt.is_password).desired_width(320.0));
+                            }
+                        } else {
+                            ui.add(egui::TextEdit::singleline(&mut self.setup_ui.wizard_answer).password(opt.is_password).desired_width(320.0));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !is_busy,
+                                    egui::Button::new(RichText::new("Continue >").strong().color(p.text_on_accent))
+                                        .fill(p.accent_cyan),
+                                )
+                                .clicked()
+                            {
+                                let bin = rclone_bin.clone();
+                                let conf = rclone_conf.clone();
+                                let rem = self.setup_ui.wizard_remote_name.clone();
+                                let is_rec = self.setup_ui.wizard_is_reconnect;
+                                let st_tok = prompt.state.clone();
+                                let ans = self.setup_ui.wizard_answer.clone();
+                                let cancel = self.setup_ui.bg_cancel_pid.clone();
+                                let (tx, rx) = channel();
+                                self.setup_ui.bg_rx = Some(rx);
+                                self.setup_ui.bg_busy_label = Some("Continuing setup (check browser if prompted)...".into());
+                                std::thread::spawn(move || {
+                                    let res = setup::wizard_continue(&bin, &conf, &rem, is_rec, &st_tok, &ans, &cancel)
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(SetupBgEvent::WizardStep(res));
+                                });
+                            }
+                            if ui.button("Cancel Wizard").clicked() {
+                                setup::cancel_active_wizard(&self.setup_ui.bg_cancel_pid);
+                                self.setup_ui.wizard_active = false;
+                                self.setup_ui.wizard_prompt = None;
+                            }
+                        });
+                    }
+                } else {
+                    ui.label(RichText::new("Waiting for browser sign-in or rclone response...").color(p.text_muted));
+                }
+            } else {
+                // Layman Popular Provider Tiles
+                ui.horizontal_wrapped(|ui| {
+                    for prov in POPULAR_PROVIDERS {
+                        let sel = self.setup_ui.add_provider_type == prov.rclone_type;
+                        if filter_chip_button(ui, prov.label, sel, p.accent_cyan, p)
+                            .on_hover_text(prov.hint)
+                            .clicked()
+                        {
+                            self.setup_ui.add_provider_type = prov.rclone_type.into();
+                            self.setup_ui.add_provider_label = prov.label.into();
+                            // Pick unique default nickname
+                            let mut cand = prov.suggested_name.to_string();
+                            let mut n = 2;
+                            while self
+                                .setup_ui
+                                .detected_remotes
+                                .iter()
+                                .any(|r| r.name.eq_ignore_ascii_case(&cand))
+                            {
+                                cand = format!("{}_{}", prov.suggested_name, n);
+                                n += 1;
+                            }
+                            self.setup_ui.add_remote_name = cand;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Account Nickname:").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.setup_ui.add_remote_name)
+                            .hint_text("e.g. gdrive or work_onedrive")
+                            .desired_width(180.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !is_busy && !self.setup_ui.add_remote_name.trim().is_empty(),
+                            egui::Button::new(
+                                RichText::new(format!("Sign In & Connect {}", self.setup_ui.add_provider_label))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text_on_accent),
+                            )
+                            .fill(p.accent_cyan),
+                        )
+                        .clicked()
+                    {
+                        let bin = rclone_bin.clone();
+                        let conf = rclone_conf.clone();
+                        let name = sanitize_segment(self.setup_ui.add_remote_name.trim());
+                        let ptype = self.setup_ui.add_provider_type.clone();
+                        let plbl = self.setup_ui.add_provider_label.clone();
+                        let cancel = self.setup_ui.bg_cancel_pid.clone();
+                        self.setup_ui.wizard_active = true;
+                        self.setup_ui.wizard_is_reconnect = false;
+                        self.setup_ui.wizard_remote_name = name.clone();
+                        self.setup_ui.wizard_provider_type = ptype.clone();
+                        self.setup_ui.wizard_provider_label = plbl;
+                        self.setup_ui.wizard_prompt = None;
+                        let (tx, rx) = channel();
+                        self.setup_ui.bg_rx = Some(rx);
+                        self.setup_ui.bg_busy_label = Some(format!("Starting setup for '{}' (browser may open)...", name));
+                        std::thread::spawn(move || {
+                            let res = setup::wizard_start_create(&bin, &conf, &name, &ptype, &cancel)
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(SetupBgEvent::WizardStep(res));
+                        });
+                    }
+                    if self.setup_ui.all_providers.is_empty() {
+                        if ui.add_enabled(!is_busy, egui::Button::new("All 70+ Providers...")).clicked() {
+                            let bin = rclone_bin.clone();
+                            let conf = rclone_conf.clone();
+                            let (tx, rx) = channel();
+                            self.setup_ui.bg_rx = Some(rx);
+                            self.setup_ui.bg_busy_label = Some("Loading full rclone provider catalog...".into());
+                            std::thread::spawn(move || {
+                                let res = setup::list_all_providers(&bin, &conf).map_err(|e| e.to_string());
+                                let _ = tx.send(SetupBgEvent::ProvidersLoaded(res));
+                            });
+                        }
+                    }
+                });
+
+                if !self.setup_ui.all_providers.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Search 70+ providers:").size(12.0).color(p.text_muted));
+                        ui.add(egui::TextEdit::singleline(&mut self.setup_ui.provider_search).desired_width(180.0));
+                        let q = self.setup_ui.provider_search.trim().to_ascii_lowercase();
+                        egui::ComboBox::from_id_salt("all_providers_combo")
+                            .width(300.0)
+                            .selected_text(&self.setup_ui.add_provider_label)
+                            .show_ui(ui, |ui| {
+                                for prov in &self.setup_ui.all_providers {
+                                    if !q.is_empty()
+                                        && !prov.description.to_ascii_lowercase().contains(&q)
+                                        && !prov.prefix.to_ascii_lowercase().contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    let lbl = format!("{} ({})", prov.description, prov.prefix);
+                                    if ui.selectable_label(self.setup_ui.add_provider_type == prov.prefix, lbl).clicked() {
+                                        self.setup_ui.add_provider_type = prov.prefix.clone();
+                                        self.setup_ui.add_provider_label = prov.description.clone();
+                                        self.setup_ui.add_remote_name = prov.prefix.clone();
+                                    }
+                                }
+                            });
+                    });
+                }
+            }
         });
     }
 
@@ -1347,8 +2674,9 @@ impl CloudStreamGui {
         ui.add_space(12.0);
 
         let mode = self.snap.state.sync_mode;
+        let mapping_mode = self.snap.config.bisync.mapping_mode;
 
-        // 1. Unmistakable Segmented Mode Toggle Card
+        // 1. Unmistakable Segmented Mode Toggle Card + Multi-Remote Mapping Toggle
         card_frame(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Sync Mode:").size(13.5).strong());
@@ -1366,10 +2694,40 @@ impl CloudStreamGui {
                     }
                 }
             });
-            ui.add_space(6.0);
-            let mode_desc = match mode {
-                SyncMode::Smart => "Smart Sync automatically promotes any edited folder to Tier 0 (Hot) and cools inactive folders down through Tiers 1–3. You can also pin any folder below.",
-                SyncMode::Scheduled => "Scheduled Sync runs every folder on its assigned fixed tier interval below, regardless of recent edit activity.",
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Multi-Remote:").size(12.5).strong().color(p.text_muted));
+                if filter_chip_button(
+                    ui,
+                    "Separate Folders per Remote",
+                    mapping_mode == FolderMappingMode::PerRemote,
+                    p.accent_emerald,
+                    p,
+                )
+                .clicked()
+                    && mapping_mode != FolderMappingMode::PerRemote
+                {
+                    self.dispatch(UiAction::SetFolderMappingMode(FolderMappingMode::PerRemote), true);
+                }
+                if filter_chip_button(
+                    ui,
+                    "Mirror Folders to All Active Remotes",
+                    mapping_mode == FolderMappingMode::MirrorAll,
+                    p.accent_violet,
+                    p,
+                )
+                .clicked()
+                    && mapping_mode != FolderMappingMode::MirrorAll
+                {
+                    self.dispatch(UiAction::SetFolderMappingMode(FolderMappingMode::MirrorAll), true);
+                }
+            });
+            ui.add_space(5.0);
+            let mode_desc = match (mode, mapping_mode) {
+                (SyncMode::Smart, FolderMappingMode::PerRemote) => "Smart Sync adapts intervals automatically. Each folder syncs to its assigned remote (or pick 'All Remotes (Mirror)' per folder).",
+                (SyncMode::Smart, FolderMappingMode::MirrorAll) => "Smart Sync adapts intervals automatically and mirrors every folder below across all sync-enabled cloud accounts.",
+                (SyncMode::Scheduled, FolderMappingMode::PerRemote) => "Scheduled Sync runs fixed intervals per tier. Each folder syncs to its assigned remote (or 'All Remotes (Mirror)').",
+                (SyncMode::Scheduled, FolderMappingMode::MirrorAll) => "Scheduled Sync runs fixed intervals and mirrors every folder below across all sync-enabled cloud accounts.",
             };
             ui.label(RichText::new(mode_desc).size(11.5).color(p.text_muted));
         });
@@ -1572,8 +2930,14 @@ impl CloudStreamGui {
 
         // 3. Add Remote Folder Card
         let cfg_snap = self.snap.config.clone();
+        let remote_names: Vec<String> = cfg_snap.remotes.iter().map(|r| r.name.clone()).collect();
         if self.new_folder_tier >= cfg_snap.bisync.tiers.len() {
             self.new_folder_tier = 0;
+        }
+        if self.new_folder_remote != "*"
+            && !remote_names.iter().any(|n| n.eq_ignore_ascii_case(&self.new_folder_remote))
+        {
+            self.new_folder_remote = remote_names.first().cloned().unwrap_or_else(|| "*".into());
         }
         card_frame(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1581,8 +2945,21 @@ impl CloudStreamGui {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_folder_input)
                         .hint_text("e.g. Documents/ActiveProject")
-                        .desired_width(270.0),
+                        .desired_width(225.0),
                 );
+                let rem_disp = if self.new_folder_remote == "*" {
+                    "All Remotes (Mirror)".to_string()
+                } else {
+                    self.new_folder_remote.clone()
+                };
+                egui::ComboBox::from_id_salt("remote_select_add")
+                    .selected_text(rem_disp)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.new_folder_remote, "*".into(), "All Remotes (Mirror)");
+                        for rn in &remote_names {
+                            ui.selectable_value(&mut self.new_folder_remote, rn.clone(), rn.clone());
+                        }
+                    });
                 let sel_name = cfg_snap
                     .bisync
                     .tiers
@@ -1611,8 +2988,16 @@ impl CloudStreamGui {
                     let clean = self.new_folder_input.trim().replace('\\', "/").trim_matches('/').to_string();
                     if !clean.is_empty() {
                         let tier_idx = self.new_folder_tier;
+                        let target = Some(self.new_folder_remote.clone());
                         self.new_folder_input.clear();
-                        self.dispatch(UiAction::AddFolder { folder: clean, tier_idx }, true);
+                        self.dispatch(
+                            UiAction::AddFolder {
+                                folder: clean,
+                                tier_idx,
+                                remote_target: target,
+                            },
+                            true,
+                        );
                     }
                 }
             });
@@ -1631,9 +3016,10 @@ impl CloudStreamGui {
         let mut to_sync: Option<String> = None;
         let mut to_pin_smart: Option<(String, Option<String>)> = None;
         let mut to_move_fixed: Option<(String, usize)> = None;
+        let mut to_set_remote: Option<(String, String)> = None;
 
         card_frame(p).show(ui, |ui| {
-            // Tier Filter Bar + Quick Search
+            // Tier Filter Bar + Remote Filter + Quick Search
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Filter:").size(12.0).strong().color(p.text_muted));
                 if filter_chip_button(
@@ -1691,13 +3077,34 @@ impl CloudStreamGui {
                     }
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.folder_search)
-                            .hint_text("Search folders...")
-                            .desired_width(155.0),
-                    );
-                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if remote_names.len() > 1 {
+                    ui.label(RichText::new("Remote:").size(12.0).strong().color(p.text_muted));
+                    let rf_lbl = match self.remote_filter.as_str() {
+                        "all" => "All Remotes".to_string(),
+                        "*" => "Mirrored".to_string(),
+                        other => other.to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("remote_filter_combo")
+                        .width(120.0)
+                        .selected_text(rf_lbl)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.remote_filter, "all".into(), "All Remotes");
+                            ui.selectable_value(&mut self.remote_filter, "*".into(), "Mirrored (*)");
+                            for rn in &remote_names {
+                                ui.selectable_value(&mut self.remote_filter, rn.clone(), rn.clone());
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.folder_search)
+                        .hint_text("Search folders...")
+                        .desired_width(210.0),
+                );
             });
 
             ui.add_space(10.0);
@@ -1711,6 +3118,12 @@ impl CloudStreamGui {
                     if !search_q.is_empty() && !folder.to_ascii_lowercase().contains(&search_q) {
                         return false;
                     }
+                    if self.remote_filter != "all" {
+                        let assigned = cfg_snap.assigned_remote_for(folder);
+                        if !assigned.eq_ignore_ascii_case(&self.remote_filter) {
+                            return false;
+                        }
+                    }
                     match &self.tier_filter {
                         TierFilter::All => true,
                         TierFilter::Smart(t) => temp_ledger.compute_tier(folder, &cfg_snap.smart_sync) == *t,
@@ -1721,21 +3134,22 @@ impl CloudStreamGui {
 
             if filtered.is_empty() {
                 ui.label(
-                    RichText::new("No offline folders match the current tier filter.")
+                    RichText::new("No offline folders match the current tier/remote filter.")
                         .size(12.5)
                         .color(p.text_muted),
                 );
             } else {
                 egui::Grid::new("smart_sync_table")
                     .striped(true)
-                    .spacing([12.0, 8.0])
+                    .spacing([10.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Folder").strong().color(p.text_muted));
+                        ui.label(RichText::new("Remote").strong().color(p.text_muted));
                         ui.label(
                             RichText::new(if mode == SyncMode::Smart {
-                                "Tier (Click to Pin / Auto)"
+                                "Tier (Pin / Auto)"
                             } else {
-                                "Fixed Tier (Editable)"
+                                "Fixed Tier"
                             })
                             .strong()
                             .color(p.text_muted),
@@ -1757,12 +3171,35 @@ impl CloudStreamGui {
                                 .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
                                 .unwrap_or_else(|| "Pending".into());
 
-                            let disp = if folder.len() > 38 {
-                                format!("...{}", &folder[folder.len() - 35..])
+                            let (_, raw_rel) = AppConfig::parse_folder_entry(folder);
+                            let disp = if raw_rel.len() > 30 {
+                                format!("...{}", &raw_rel[raw_rel.len() - 27..])
                             } else {
-                                folder.clone()
+                                raw_rel.to_string()
                             };
                             ui.label(RichText::new(disp).size(12.5)).on_hover_text(folder);
+
+                            if mapping_mode == FolderMappingMode::MirrorAll {
+                                pill(ui, "All Remotes", p.accent_violet, p.is_dark);
+                            } else {
+                                let cur_rem = cfg_snap.assigned_remote_for(folder);
+                                let rem_lbl = if cur_rem == "*" { "All (Mirror)" } else { &cur_rem };
+                                egui::ComboBox::from_id_salt(("rem_row", row_idx))
+                                    .width(96.0)
+                                    .selected_text(RichText::new(rem_lbl).size(11.5).color(if cur_rem == "*" { p.accent_violet } else { p.accent_emerald }))
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(cur_rem == "*", "All Remotes (Mirror)").clicked() && cur_rem != "*" {
+                                            to_set_remote = Some((folder.clone(), "*".into()));
+                                        }
+                                        for rn in &remote_names {
+                                            if ui.selectable_label(cur_rem.eq_ignore_ascii_case(rn), rn).clicked()
+                                                && !cur_rem.eq_ignore_ascii_case(rn)
+                                            {
+                                                to_set_remote = Some((folder.clone(), rn.clone()));
+                                            }
+                                        }
+                                    });
+                            }
 
                             match mode {
                                 SyncMode::Smart => {
@@ -1868,6 +3305,9 @@ impl CloudStreamGui {
         }
         if let Some((folder, tier_idx)) = to_move_fixed {
             self.dispatch(UiAction::SetFolderFixedTier { folder, tier_idx }, true);
+        }
+        if let Some((folder, remote_target)) = to_set_remote {
+            self.dispatch(UiAction::SetFolderRemote { folder, remote_target }, true);
         }
     }
 
@@ -2568,7 +4008,7 @@ impl CloudStreamGui {
 
 /// Custom sidebar navigation button with active cyan left-accent bar and crisp vector icon.
 fn draw_nav_item(ui: &mut egui::Ui, tab: Tab, label: &str, selected: bool, p: &ThemePalette) -> bool {
-    let desired = Vec2::new(198.0, 34.0);
+    let desired = Vec2::new(198.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hovered = resp.hovered();
 
@@ -2617,6 +4057,14 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
                 painter.rect_stroke(r, Rounding::same(1.0), st);
             }
         }
+        Tab::SetupAccounts => {
+            // Cloud silhouette with small plus/plug feel
+            painter.circle_stroke(Pos2::new(c.x - 2.0, c.y + 0.5), 3.6, st);
+            painter.circle_stroke(Pos2::new(c.x + 2.5, c.y + 1.0), 2.8, st);
+            painter.line_segment([Pos2::new(c.x - 5.0, c.y + 4.1), Pos2::new(c.x + 4.8, c.y + 4.1)], st);
+            painter.line_segment([Pos2::new(c.x + 4.8, c.y - 5.5), Pos2::new(c.x + 4.8, c.y - 1.5)], Stroke::new(1.4_f32, col));
+            painter.line_segment([Pos2::new(c.x + 2.8, c.y - 3.5), Pos2::new(c.x + 6.8, c.y - 3.5)], Stroke::new(1.4_f32, col));
+        }
         Tab::Telemetry => {
             let pts = vec![
                 Pos2::new(c.x - 6.5, c.y + 2.0),
@@ -2659,9 +4107,9 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
             // Terminal / log document lines icon
             let box_r = Rect::from_center_size(c, Vec2::new(12.0, 12.0));
             painter.rect_stroke(box_r, Rounding::same(2.0), st);
-            painter.line_segment([Pos2::new(c.x - 3.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y - 2.5)], Stroke::new(1.2, col));
-            painter.line_segment([Pos2::new(c.x - 3.5, c.y + 0.3), Pos2::new(c.x + 3.5, c.y + 0.3)], Stroke::new(1.2, col));
-            painter.line_segment([Pos2::new(c.x - 3.5, c.y + 3.0), Pos2::new(c.x + 1.2, c.y + 3.0)], Stroke::new(1.2, col));
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y - 2.5)], Stroke::new(1.2_f32, col));
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y + 0.3), Pos2::new(c.x + 3.5, c.y + 0.3)], Stroke::new(1.2_f32, col));
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y + 3.0), Pos2::new(c.x + 1.2, c.y + 3.0)], Stroke::new(1.2_f32, col));
         }
         Tab::About => {
             painter.circle_stroke(c, 6.0, st);

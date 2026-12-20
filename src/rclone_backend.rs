@@ -56,6 +56,7 @@ pub fn assign_child_to_job(child: &Child) {
 #[cfg(not(windows))]
 pub fn assign_child_to_job(_child: &Child) {}
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RcloneListItem {
     #[serde(rename = "Path")]
@@ -72,6 +73,7 @@ pub struct RcloneListItem {
     pub is_dir: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct ListResponse {
     list: Vec<RcloneListItem>,
@@ -123,6 +125,7 @@ impl RcloneBackend {
         Path::new(&self.cfg.config_path).exists()
     }
 
+    #[allow(dead_code)]
     pub fn remote_name(&self) -> &str {
         &self.cfg.remote_name
     }
@@ -218,6 +221,7 @@ impl RcloneBackend {
     }
 
     /// Lists entries in `<remote>:<subpath>` via `operations/list`.
+    #[allow(dead_code)]
     pub async fn list_dir(&self, subpath: &str) -> Result<Vec<RcloneListItem>> {
         let fs_spec = format!("{}:", self.cfg.remote_name);
         let resp = self
@@ -267,9 +271,10 @@ impl RcloneBackend {
         Ok(bytes.to_vec())
     }
 
-    /// Uploads a single locally modified file (e.g. saved inside the CFAPI Sync Root) to the cloud remote.
-    pub fn upload_single_file(
+    /// Uploads a single locally modified file (e.g. saved inside a CFAPI Sync Root) to a specific remote.
+    pub fn upload_single_file_to_remote(
         &self,
+        remote_name: &str,
         local_file: &Path,
         remote_rel_path: &str,
         bwlimit: &str,
@@ -279,7 +284,7 @@ impl RcloneBackend {
         }
         let remote_dst = format!(
             "{}:{}",
-            self.cfg.remote_name,
+            remote_name,
             remote_rel_path.trim_start_matches('/')
         );
 
@@ -311,58 +316,62 @@ impl RcloneBackend {
         assign_child_to_job(&child);
         let status = child.wait()?;
         if status.success() {
-            info!("Uploaded '{}' cleanly.", remote_rel_path);
+            info!("Uploaded '{}' to '{}' cleanly.", remote_rel_path, remote_name);
             Ok(())
         } else {
             Err(anyhow!(
-                "rclone copyto failed for '{}' (exit {})",
+                "rclone copyto failed for '{}' -> '{}' (exit {})",
                 remote_rel_path,
+                remote_name,
                 status
             ))
         }
     }
 
-    /// Runs a single folder `rclone bisync` with dynamic `(bwlimit, transfers)` from Performance/Thermal controller.
-    pub fn run_bisync_folder(
+    /// Runs a single folder `rclone bisync` against a specific remote and local path, isolating bisync
+    /// state per remote (while preserving legacy primary-remote state so existing folders never re-resync).
+    pub fn run_bisync_for_remote(
         &self,
-        bisync: &BisyncConfig,
+        remote_name: &str,
+        is_primary_remote: bool,
+        local_path: &Path,
+        ignore_patterns: &[String],
         rel_folder: &str,
         effective_bwlimit: &str,
         effective_transfers: u32,
+        allow_remote_mkdir_if_local_nonempty: bool,
     ) -> Result<()> {
         let data_dir = crate::config::app_local_data_dir();
-        let state_dir = data_dir.join("bisync_work");
+        let legacy_state_dir = data_dir.join("bisync_work");
+        let safe_remote = crate::config::sanitize_segment(remote_name);
+        let remote_state_dir = legacy_state_dir.join(&safe_remote);
         let log_dir = data_dir.join("logs");
-        fs::create_dir_all(&state_dir)?;
+        fs::create_dir_all(&legacy_state_dir)?;
+        fs::create_dir_all(&remote_state_dir)?;
         fs::create_dir_all(&log_dir)?;
 
+        let safe_key = crate::config::sanitize_segment(rel_folder);
+        let legacy_marker = legacy_state_dir.join(format!("{}.initialized", safe_key));
+        let remote_marker = remote_state_dir.join(format!("{}.initialized", safe_key));
+
+        // Preserve existing primary-remote bisync workdir so users upgrading from v0.5.0 do not trigger a resync
+        let (state_dir, marker) = if is_primary_remote && legacy_marker.exists() && !remote_marker.exists() {
+            (legacy_state_dir, legacy_marker)
+        } else {
+            (remote_state_dir, remote_marker)
+        };
+
         let filter_path = state_dir.join("filters.txt");
-        fs::write(&filter_path, bisync.ignore_patterns.join("\n"))?;
+        fs::write(&filter_path, ignore_patterns.join("\n"))?;
+        fs::create_dir_all(local_path)?;
 
-        let local_path = rel_folder
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .fold(PathBuf::from(&bisync.offline_root), |acc, seg| acc.join(seg));
-        fs::create_dir_all(&local_path)?;
-
-        let remote_path = format!("{}:{}", self.cfg.remote_name, rel_folder);
-        let safe_key: String = rel_folder
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let marker = state_dir.join(format!("{}.initialized", safe_key));
+        let remote_path = format!("{}:{}", remote_name, rel_folder);
         let log_file = log_dir.join("bisync.log");
 
         let mut args = vec![
             "bisync".to_string(),
             local_path.to_string_lossy().into_owned(),
-            remote_path,
+            remote_path.clone(),
             "--config".into(),
             self.cfg.config_path.clone(),
             "--filters-file".into(),
@@ -389,14 +398,32 @@ impl RcloneBackend {
         }
 
         if !marker.exists() {
-            args.push("--resync".into());
-            args.push("--resync-mode".into());
-            args.push("path2".into());
+            let local_has_entries = fs::read_dir(local_path)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some();
+            if allow_remote_mkdir_if_local_nonempty && local_has_entries {
+                let mut mk = Command::new(&self.cfg.binary_path);
+                mk.args(["mkdir", &remote_path, "--config", &self.cfg.config_path])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                mk.creation_flags(CREATE_NO_WINDOW);
+                let _ = mk.status();
+                args.push("--resync".into());
+                args.push("--resync-mode".into());
+                args.push("newer".into());
+            } else {
+                args.push("--resync".into());
+                args.push("--resync-mode".into());
+                args.push("path2".into());
+            }
         }
 
         info!(
-            "Running rclone bisync for '{}' (bwlimit={}, transfers={})",
-            rel_folder, effective_bwlimit, effective_transfers
+            "Running rclone bisync [{}] for '{}' (bwlimit={}, transfers={})",
+            remote_name, rel_folder, effective_bwlimit, effective_transfers
         );
         let mut cmd = Command::new(&self.cfg.binary_path);
         cmd.args(&args)
@@ -412,16 +439,42 @@ impl RcloneBackend {
         let status = child.wait()?;
         if status.success() {
             let _ = fs::write(&marker, chrono::Utc::now().to_rfc3339());
-            info!("Bisync succeeded for '{}'", rel_folder);
+            info!("Bisync [{}] succeeded for '{}'", remote_name, rel_folder);
             Ok(())
         } else {
-            warn!("Bisync exited with {} for '{}'", status, rel_folder);
+            warn!("Bisync [{}] exited with {} for '{}'", remote_name, status, rel_folder);
             Err(anyhow!(
-                "rclone bisync failed for '{}' (exit {})",
+                "rclone bisync failed for '{}:{}' (exit {})",
+                remote_name,
                 rel_folder,
                 status
             ))
         }
+    }
+
+    /// Runs a single folder `rclone bisync` with dynamic `(bwlimit, transfers)` from Performance/Thermal controller.
+    #[allow(dead_code)]
+    pub fn run_bisync_folder(
+        &self,
+        bisync: &BisyncConfig,
+        rel_folder: &str,
+        effective_bwlimit: &str,
+        effective_transfers: u32,
+    ) -> Result<()> {
+        let local_path = rel_folder
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .fold(PathBuf::from(&bisync.offline_root), |acc, seg| acc.join(seg));
+        self.run_bisync_for_remote(
+            &self.cfg.remote_name,
+            true,
+            &local_path,
+            &bisync.ignore_patterns,
+            rel_folder,
+            effective_bwlimit,
+            effective_transfers,
+            false,
+        )
     }
 
     pub fn stop(&mut self) {
