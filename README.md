@@ -79,7 +79,7 @@ A background cloud sync client should be invisible. Instead, Microsoft's bloated
 
 **CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native OS integration layer in a single lightweight Rust binary for **Windows, Linux, and macOS**:
 
-- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern 7-tab desktop app (*Overview, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings, Logs, About & Links*) with a bottom-left **Dark / Light / System** theme toggle and full GUI-first Settings (no TOML editing required), running as an **on-demand UI process** over localhost IPC: closing (`×`) or minimizing to the tray exits the UI process completely for **true `0.0%` idle CPU, `0%` GPU, and ~21 MB daemon RAM**
+- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern 8-tab desktop app (*Overview, Setup & Accounts, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings, Logs, About & Links*) with a bottom-left **Dark / Light / System** theme toggle, full GUI-first Settings, and **100% zero-preinstall 1-click setup** (auto-downloads `rclone`, `WinFsp`/`FUSE3`, and Windows SSD Sensor Helper with no `winget`, Homebrew, or terminal required!), running as an **on-demand UI process** over localhost IPC for **true `0.0%` idle CPU, `0%` GPU, and ~21 MB daemon RAM**
 - **Optional Live Temp & Throughput History Graph (OFF by default)** — plots SSD Controller/NAND temperatures alongside live Read/Write MB/s using a ~34 KB in-RAM ring buffer and **0 extra disk I/O**, with CSV export
 - **Native On-Demand Streaming on Every OS:**
   - **Windows:** Native **Cloud Files API (`CldFlt`)** Explorer placeholders + lazy browsing + `Pin`/`Unpin` + **WinFsp Virtual Drive (`O:\`)** (`--network-mode`) + Win32 Job Object automatic child cleanup
@@ -93,17 +93,17 @@ A background cloud sync client should be invisible. Instead, Microsoft's bloated
 
 ## Screenshots
 
-| Smart Sync, Inline Schedules & Tier Filters | GUI-First Settings (No TOML Required) |
+| Zero-Preinstall Setup & Multi-Cloud Accounts | Multi-Remote Smart Sync, Schedules & Filters |
 | :---: | :---: |
-| ![Smart Sync](docs/screenshots/smart_sync.png) | ![Settings](docs/screenshots/settings.png) |
+| ![Setup and Cloud Accounts](docs/screenshots/setup_accounts.png) | ![Smart Sync](docs/screenshots/smart_sync.png) |
 
-| Light Mode Dashboard (`Dark / Light / System`) | Live SSD Temp & Throughput Graph *(Opt-in)* |
+| Multi-Remote Dashboard (`Dark / Light / System`) | GUI-First Settings (No TOML Required) |
 | :---: | :---: |
-| ![Light Mode Dashboard](docs/screenshots/dashboard_light.png) | ![Temp & Throughput](docs/screenshots/telemetry_graph.png) |
+| ![Light Mode Dashboard](docs/screenshots/dashboard_light.png) | ![Settings](docs/screenshots/settings.png) |
 
-| Decoupled Speed & Thermal Guard | Dedicated Activity Logs |
+| Live SSD Temp & Throughput Graph *(Opt-in)* | Dedicated Activity Logs |
 | :---: | :---: |
-| ![Speed & Thermal Guard](docs/screenshots/perf_thermal.png) | ![Activity Logs](docs/screenshots/logs.png) |
+| ![Temp & Throughput](docs/screenshots/telemetry_graph.png) | ![Activity Logs](docs/screenshots/logs.png) |
 
 See the **[User Guide](docs/USER_GUIDE.md)** for a complete walkthrough of every view, folder, and sync tier.
 
@@ -145,12 +145,12 @@ flowchart TD
 
 ## Key Features
 
-### 1. Three Purpose-Built Cloud Locations + `rclone rcd`
-CloudStream separates on-demand streaming from offline mirrors so your SSD never gets ground by cold archives:
-- **WinFsp Virtual Drive (`O:\` on Windows · FUSE3 on Linux · `nfsmount`/macFUSE on macOS):** Mounts your entire cloud account on demand with a configurable local **VFS Cache Cap** (default `1G`, auto-evicted after `1h`) — keep it small (`512M–1G`) on warm laptops or raise it (`5G–20G`) in **Settings** if you work with multi-GB media/archives. On Windows, `--network-mode` blocks Windows Search Indexer and Defender from crawling your cloud.
-- **CFAPI Sync Root (`C:\Users\<you>\CloudStream`, Windows only, optional):** Native Windows Cloud Files API (`CldFlt`) placeholder folder (`0` bytes on disk until opened) with Explorer **Pin / Unpin** and a 5-second debounced auto-upload watcher — completely optional if you prefer `O:\` + Offline Sync.
-- **Offline Sync Folder (`C:\Users\<you>\CloudStream_Offline`):** True local mirror for your chosen always-offline folders, synchronized two-way via `rclone bisync`.
-- **`rclone rcd` (Background Engine):** Official unmodified `rclone`'s localhost-only Remote Control Daemon (`127.0.0.1:55721`) powering listings, CFAPI streaming, and health checks using your existing `rclone.conf` (never exposed externally).
+### 1. Three Purpose-Built Cloud Locations + `rclone rcd` *(Per Account!)*
+CloudStream separates on-demand streaming from offline mirrors so your SSD never gets ground by cold archives — and now supports **multiple cloud accounts simultaneously** (with live hot-reload, no restart required):
+- **Virtual Cloud Drive (`O:`, `G:`, ... WinFsp on Windows · FUSE3 on Linux · `nfsmount`/macFUSE on macOS):** Mounts each enabled account on demand with a configurable local **VFS Cache Cap** (default `1G`, auto-evicted after `1h`) — keep it small (`512M–1G`) on warm laptops or raise it (`5G–20G`) in **Settings** if you work with multi-GB media/archives. On Windows, `--network-mode` blocks Windows Search Indexer and Defender from crawling your cloud.
+- **CFAPI Sync Root (`C:\Users\<you>\CloudStream`, Windows only, optional):** Native Windows Cloud Files API (`CldFlt`) placeholder folders (`0` bytes on disk until opened) with Explorer **Pin / Unpin** and a 5-second debounced auto-upload watcher — enable independently for **any** connected account (`OneDrive`, `Google Drive`, `S3`, `Dropbox`, etc.).
+- **Offline Sync Folder (`C:\Users\<you>\CloudStream_Offline`):** True local mirror for your chosen always-offline folders, synchronized two-way via `rclone bisync`. Choose between **`Separate Folders per Remote`** (assign each folder to its own backend or pick `All Remotes` per folder) or **`Mirror Folders to All Active Remotes`** for automatic multi-cloud redundancy!
+- **`rclone rcd` (Background Engine):** One shared localhost-only official `rclone` daemon (`127.0.0.1:55721`) powering listings, CFAPI streaming, and quota checks across all remotes using your existing `rclone.conf`.
 
 ### 2. Smart Sync Tiers vs. Scheduled Sync (Why Multiple Tiers Save Your SSD)
 Instead of scanning every folder continuously like `OneDrive.exe`, CloudStream splits offline folders across **4 adaptive tiers** driven by a passive OS kernel watcher (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `FSEvents` on macOS — **0% idle CPU and 0 disk IOPS**). Active folders sync every **5 minutes**, while untouched archives cool down to **12 hours**:
@@ -181,12 +181,13 @@ Different SSD brands expose temperatures differently (for example, Samsung NVMe 
 
 ---
 
-## Requirements
+## Zero Pre-Installs Required (Single "Smart Thin" Binary)
 
-- **Official [`rclone`](https://rclone.org/downloads/)** installed with at least one configured remote (`rclone config`)
-- **Windows 10 (1903+) / Windows 11 (64-bit):** Optional [`WinFsp`](https://winfsp.dev/) runtime (`winget install WinFsp.WinFsp`) for `O:\` virtual drive mode
-- **Linux (`x86_64` / `aarch64`):** Built-in `fuse3` (`fusermount3`) for on-demand mounts; works on both X11 and Wayland; rootless SSD thermal/throughput telemetry via `/sys/class/hwmon` & `/proc/diskstats`
-- **macOS (`arm64` / `x86_64`):** Uses built-in `rclone nfsmount` out of the box (or optional `macFUSE`); optional `smartmontools` for SSD temperature readings
+Just download the single **CloudStream** executable for your platform and launch it. The built-in **`Setup & Accounts`** tab automatically installs everything fresh from official upstream sources (**no `winget`, Homebrew, `curl`, `unzip`, or manual PowerShell needed**):
+- **`rclone`:** Direct HTTPS download from `downloads.rclone.org` + SHA-256 verification + in-memory extraction (zero admin)
+- **Windows:** Direct signed **`WinFsp` MSI** download (`msiexec /passive`) + 1-click **`SSD Sensor Helper`** (`schtasks.exe`)
+- **Linux (`x86_64` / `aarch64`):** `pkexec` auto-install for `fuse3` (`apt-get` / `dnf` / `zypper` / `pacman` / `apk`) + rootless `/sys/class/hwmon` SSD telemetry
+- **macOS (`arm64` / `x86_64`):** Built-in `rclone nfsmount` works out of the box (no kernel extensions needed)
 
 ---
 
@@ -194,9 +195,9 @@ Different SSD brands expose temperatures differently (for example, Samsung NVMe 
 
 ### Pre-Built Binaries (Windows & Linux)
 Download the latest release binary from **[GitHub Releases](https://github.com/rahulraj80/CloudStream/releases)**:
-- `cloudstream-v0.5.0-windows-x64.exe` — Windows 10/11 (x64)
-- `cloudstream-v0.5.0-linux-x64` — Linux (Intel/AMD 64-bit)
-- `cloudstream-v0.5.0-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
+- `cloudstream-v0.6.0-windows-x64.exe` — Windows 10/11 (x64)
+- `cloudstream-v0.6.0-linux-x64` — Linux (Intel/AMD 64-bit)
+- `cloudstream-v0.6.0-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
 
 ### Install or Build via Cargo (Windows, Linux & macOS)
 

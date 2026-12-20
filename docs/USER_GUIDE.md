@@ -15,15 +15,16 @@ This guide walks you through setup, the three cloud access folders, `rclone rcd`
    - [3. Offline Sync Folder (`C:\Users\<you>\CloudStream_Offline`)](#3-offline-sync-folder-cusersyoucloudstream_offline)
    - [4. What is `rclone rcd`?](#4-what-is-rclone-rcd)
 3. [Sync Tiers Explained: Why Multiple Tiers Exist & How to Customize Schedules](#sync-tiers-explained-why-multiple-tiers-exist--how-to-customize-schedules)
-4. [Installation & First-Time Setup](#installation--first-time-setup)
-5. [GUI Walkthrough (7 Tabs + Dark / Light / System Theme)](#gui-walkthrough-7-tabs--dark--light--system-theme)
+4. [Zero-Preinstall First-Time Setup (`Setup & Accounts`)](#zero-preinstall-first-time-setup-setup--accounts)
+5. [GUI Walkthrough (8 Tabs + Dark / Light / System Theme)](#gui-walkthrough-8-tabs--dark--light--system-theme)
    - [Overview (Dashboard)](#1-overview-dashboard)
-   - [Temp & Throughput Graph](#2-temp--throughput-graph)
-   - [Smart Sync & Folders](#3-smart-sync--folders)
-   - [Speed & Thermal Guard](#4-speed--thermal-guard)
-   - [Settings (GUI-First)](#5-settings-gui-first)
-   - [Logs](#6-logs)
-   - [About & Links](#7-about--links)
+   - [Setup & Accounts (Zero-Preinstall + Multi-Cloud)](#2-setup--accounts-zero-preinstall--multi-cloud)
+   - [Temp & Throughput Graph](#3-temp--throughput-graph)
+   - [Smart Sync & Folders](#4-smart-sync--folders)
+   - [Speed & Thermal Guard](#5-speed--thermal-guard)
+   - [Settings (GUI-First)](#6-settings-gui-first)
+   - [Logs](#7-logs)
+   - [About & Links](#8-about--links)
 6. [System Tray Quick Controls](#system-tray-quick-controls)
 7. [Optional: Live SSD Temperature Helper](#optional-live-ssd-temperature-helper)
 8. [CLI Reference](#cli-reference)
@@ -119,57 +120,34 @@ Everything can be edited directly in **Smart Sync & Folders** and applies **live
 
 ---
 
-## Installation & First-Time Setup
+## Zero-Preinstall First-Time Setup (`Setup & Accounts`)
 
-### Prerequisites
+CloudStream ships as a **single evergreen "Smart Thin" binary** per platform — **no pre-installs required** (`winget`, Homebrew, `curl`, `unzip`, or manual PowerShell scripts are **not** needed).
 
-#### Windows (10 / 11, 64-bit)
-1. Install official **`rclone`** and configure at least one remote:
-   ```powershell
-   winget install Rclone.Rclone
-   rclone config
-   ```
-2. *(Optional, for `O:\` virtual drive mode)* Install **WinFsp**:
-   ```powershell
-   winget install WinFsp.WinFsp
-   ```
-3. Download `cloudstream-v0.5.0-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and run `cloudstream.exe init-config` then `cloudstream.exe run`.
+### Just Download & Launch
+- **Windows (10/11, x64):** Download `cloudstream-v0.6.0-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
+- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.0-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
+- **macOS (`arm64` / `x86_64`):** Install via `cargo install --git https://github.com/rahulraj80/CloudStream` and run `cloudstream`.
 
-#### Linux (`x86_64` & `aarch64`)
-1. Install **`rclone`** and **`fuse3`** (usually pre-installed):
-   ```bash
-   sudo apt install rclone fuse3
-   rclone config
-   ```
-2. Download `cloudstream-v0.5.0-linux-x64` (or `linux-aarch64`) from [Releases](https://github.com/rahulraj80/CloudStream/releases) (or run `cargo install --git https://github.com/rahulraj80/CloudStream`):
-   ```bash
-   chmod +x cloudstream-v0.5.0-linux-x64
-   sudo mv cloudstream-v0.5.0-linux-x64 /usr/local/bin/cloudstream
-   cloudstream init-config
-   cloudstream run
-   ```
-   - Config lives at `~/.config/CloudStream/cloudstream.toml`.
-   - Default FUSE3 mount is `~/CloudStream`, and SSD temperature + throughput telemetry work **without root** via `/sys/class/hwmon` and `/proc/diskstats`.
-   - Login auto-start (`cloudstream startup enable`) creates `~/.config/autostart/cloudstream.desktop`.
-
-#### macOS (`arm64` & `x86_64`)
-1. Install **`rclone`** (and optionally `smartmontools` for SSD temps) via Homebrew:
-   ```bash
-   brew install rclone
-   rclone config
-   ```
-2. Install CloudStream via Cargo:
-   ```bash
-   cargo install --git https://github.com/rahulraj80/CloudStream
-   cloudstream init-config
-   cloudstream run
-   ```
-   - Uses built-in `rclone nfsmount` by default (no kernel extension/SIP changes required), or `rclone mount` automatically if `macFUSE` is installed.
-   - Login auto-start (`cloudstream startup enable`) creates `~/Library/LaunchAgents/com.cloudstream.agent.plist`.
+On first launch, CloudStream detects missing dependencies or accounts and **opens directly to `Setup & Accounts`**:
+- **Step 1 — Prerequisites (1-Click Install):**
+  - **`rclone` Cloud Engine (Required):** Direct HTTPS download from `downloads.rclone.org` with SHA-256 checksum verification and pure-Rust in-memory extraction into your user folder (**no admin rights required**). Already have `rclone`? Click **Auto-Detect**.
+  - **Virtual Drive Driver (Optional):**
+    - **Windows (`WinFsp`):** Downloads the official signed WinFsp MSI directly from GitHub Releases and runs built-in `msiexec.exe /passive` (**no `winget` needed**).
+    - **Linux (`FUSE3`):** Installs `fuse3` via `pkexec` (`apt-get update && install`, `dnf`, `zypper`, `pacman`, or `apk`).
+    - **macOS:** Built-in `rclone nfsmount` works out of the box with zero installs (**no Homebrew needed**).
+  - **SSD Sensor Helper (Windows, Optional):** 1-click **`Enable Helper (1-Click)`** UAC setup using built-in `schtasks.exe` for live NVMe/SATA temperatures & auto-throttling — zero PowerShell scripts required. *(Linux reads `/sys/class/hwmon` natively without root.)*
+- **Step 2 — Connected Cloud Accounts & Per-Account Streaming:**
+  - Every connected account gets its own **On-Demand Virtual Drive** toggle (`O:`, `G:`, ... on Windows; per-account dirs on Linux/macOS), **Windows Explorer CFAPI Placeholders (`Pin / Unpin`)** toggle, and **Include in Offline Sync** toggle.
+  - Click **Apply Streaming Changes** to mount/unmount drives live with zero restart!
+  - Manage any account with **Test & Quota**, **Reconnect** (re-auth OAuth in browser), **Edit** (non-secret options), **Set Primary**, or 2-click **Remove**.
+- **Step 3 — Add a Cloud Account (Guided Browser Wizard):**
+  - Pick a popular preset (**Microsoft OneDrive**, **Google Drive**, **Dropbox**, **Box**, **pCloud**, **MEGA**, **Nextcloud / WebDAV**, **S3 / R2 / B2**, **SFTP**) or search **All 70+ Providers...**.
+  - CloudStream runs `rclone`'s non-interactive JSON setup wizard natively inside the app — zero black terminal windows!
 
 ---
 
-## GUI Walkthrough (7 Tabs + Dark / Light / System Theme)
+## GUI Walkthrough (8 Tabs + Dark / Light / System Theme)
 
 Launching CloudStream opens the native desktop interface. Clicking the window close button (`×`) or **Minimize to Tray** exits the UI process completely (keeping idle CPU at **0.0%** and GPU at **0%**) while the background daemon and System Tray remain active. Left-clicking the tray icon reopens the window instantly.
 
@@ -184,11 +162,19 @@ Use the **Dark | Light | System** toggle at the **bottom-left of the sidebar** t
 The **Overview** tab gives you an at-a-glance summary of every engine:
 - **SSD Thermal & Health Card:** Live Peak/Controller temperature, Composite/NAND temperature, live Read/Write MB/s throughput, SMART spare/wear indicators, and a progress bar relative to your SSD's factory warning temperature (`WCTEMP`).
 - **Sync Controls Card:** Trigger **Sync All Now** or **Sync Tier 0 (Hot)** on demand, or pause background sync OneDrive-style for **2h / 8h / 24h / Indefinite** (with a one-click **Resume** button whenever paused).
-- **Cloud Engines & Quick Access Card:** Displays `● rclone rcd: Online` in the header, quiet status dots for your **WinFsp Drive (`O:`)**, **CFAPI Sync Root**, and **Offline Sync**, and prominent colored **Open…** action buttons below.
+- **Cloud Engines & Quick Access Card:** Displays `● rclone rcd: Online` in the header, plus quick-open cards for every connected account's **Virtual Drive (`O:`, `G:`, ...)**, **CFAPI Sync Root**, and **Offline Folder** (with a **Manage Accounts ↗** shortcut when multiple accounts are connected).
 
 ---
 
-### 2. Temp & Throughput Graph
+### 2. Setup & Accounts (Zero-Preinstall + Multi-Cloud)
+
+![CloudStream Setup and Cloud Accounts](screenshots/setup_accounts.png)
+
+Walks through **Step 1 (Prerequisites)**, **Step 2 (Connected Cloud Accounts & Per-Account On-Demand Streaming)**, and **Step 3 (Guided Browser Setup for 70+ Providers)** — all without opening a terminal or installing external package managers.
+
+---
+
+### 3. Temp & Throughput Graph
 
 ![CloudStream Temp and Throughput Graph](screenshots/telemetry_graph.png)
 
@@ -200,20 +186,23 @@ The **Temp & Throughput** tab provides an optional, ultra-lightweight live recor
 
 ---
 
-### 3. Smart Sync & Folders
+### 4. Smart Sync & Folders
 
 ![CloudStream Smart Sync and Folders](screenshots/smart_sync.png)
 
-The **Smart Sync & Folders** tab gives full GUI control over offline mirroring and schedules:
+The **Smart Sync & Folders** tab gives full GUI control over offline mirroring, schedules, and **multi-remote mapping**:
 - **Sync Mode Switcher:** Crisp segmented buttons to switch between **Smart Sync (Adaptive Tiers)** and **Scheduled Sync (Fixed Tiers)**.
+- **Multi-Remote Strategy Toggle:**
+  - **`Separate Folders per Remote` (Default):** Assign each folder to a specific cloud backend (`onedrive`, `gdrive`, ...) — or pick **`All Remotes (Mirror)`** on individual critical folders. Secondary remotes automatically use isolated local folders (`CloudStream_Offline_<remote>`) with zero collisions.
+  - **`Mirror Folders to All Active Remotes`:** Synchronizes every offline folder sequentially across all sync-enabled cloud accounts (`Local ↔ Remote 1`, then `Local ↔ Remote 2`) for multi-cloud redundancy.
 - **Inline Schedule Editor:** Edit Smart Sync intervals & promotion/cooldown windows — or Fixed Tier names & intervals (including `+ Add Tier`) — and save live without restarting.
-- **Add Remote Folder:** Type any remote path, choose its fixed tier, and click **`+ Add Folder`**.
-- **Tier Filter Bar & Search:** Filter folders by tier with live counts (`All`, `Tier 0 Hot`, `Tier 1 Warm`, `Tier 2 Cool`, `Tier 3 Cold`, or fixed tier names) and search by folder name.
-- **Inline Tier Pinning / Editing:** Click any folder's Tier dropdown to **Pin** a Smart Tier (or return to `Auto`) in Smart mode, or move the folder to another fixed tier in Scheduled mode.
+- **Add Remote Folder:** Type any remote path, pick its target remote (`All Remotes` or a specific account) and tier, and click **`+ Add Folder`**.
+- **Tier & Remote Filter Bar + Search:** Filter by tier chips (`All`, `Tier 0 Hot`, `Tier 1 Warm`, `Tier 2 Cool`, `Tier 3 Cold`, or fixed tier names), by **Remote** dropdown, or search by folder name.
+- **Inline Editing:** Change any folder's **Remote** assignment or **Tier (`Pin` / `Auto` or fixed tier)** directly inside the table.
 
 ---
 
-### 4. Speed & Thermal Guard
+### 5. Speed & Thermal Guard
 
 ![CloudStream Speed and Thermal Guard](screenshots/perf_thermal.png)
 
@@ -231,7 +220,7 @@ CloudStream keeps **Performance** and **Thermal Protection** strictly decoupled:
 
 ---
 
-### 5. Settings (GUI-First)
+### 6. Settings (GUI-First)
 
 ![CloudStream Settings](screenshots/settings.png)
 
@@ -244,7 +233,7 @@ The dedicated **Settings** tab lets you configure CloudStream directly without e
 
 ---
 
-### 6. Logs
+### 7. Logs
 
 ![CloudStream Activity Logs](screenshots/logs.png)
 
@@ -254,7 +243,7 @@ The dedicated **Logs** tab gives you a clean, full-height event console:
 
 ---
 
-### 7. About & Links
+### 8. About & Links
 
 ![CloudStream About and Links](screenshots/about.png)
 
