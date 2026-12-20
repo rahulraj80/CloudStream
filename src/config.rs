@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -94,6 +95,34 @@ impl ThermalPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    Dark,
+    Light,
+    System,
+}
+
+impl Default for ThemePreference {
+    fn default() -> Self {
+        Self::Dark
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub theme: ThemePreference,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::Dark,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub rclone: RcloneConfig,
@@ -105,6 +134,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub smart_sync: SmartSyncConfig,
     pub bisync: BisyncConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +286,28 @@ pub struct SmartSyncConfig {
     /// Days since last modification to stay in Tier 2 (Cool); older cools to Tier 3
     #[serde(default = "default_cool_days")]
     pub cool_window_days: i64,
+    /// Optional per-folder Smart Tier overrides (e.g. "Documents/Active" = "tier0" | "tier1" | "tier2" | "tier3")
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_tiers: BTreeMap<String, String>,
+}
+
+impl SmartSyncConfig {
+    pub fn pinned_tier_key(&self, folder: &str) -> Option<&str> {
+        self.pinned_tiers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(folder))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_pinned_tier(&mut self, folder: &str, tier_key: Option<String>) {
+        self.pinned_tiers
+            .retain(|k, _| !k.eq_ignore_ascii_case(folder));
+        if let Some(key) = tier_key {
+            if matches!(key.as_str(), "tier0" | "tier1" | "tier2" | "tier3") {
+                self.pinned_tiers.insert(folder.to_string(), key);
+            }
+        }
+    }
 }
 
 fn default_t0() -> u64 {
@@ -290,6 +343,7 @@ impl Default for SmartSyncConfig {
             hot_window_hours: default_hot_hrs(),
             warm_window_hours: default_warm_hrs(),
             cool_window_days: default_cool_days(),
+            pinned_tiers: BTreeMap::new(),
         }
     }
 }
@@ -499,6 +553,7 @@ impl AppConfig {
                     },
                 ],
             },
+            ui: UiConfig::default(),
         }
     }
 
@@ -536,5 +591,34 @@ impl AppConfig {
             }
         }
         out
+    }
+
+    /// Returns the index in `bisync.tiers` that currently owns `folder` (case-insensitive).
+    pub fn fixed_tier_index_for(&self, folder: &str) -> Option<usize> {
+        self.bisync.tiers.iter().position(|t| {
+            t.folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(folder))
+        })
+    }
+
+    /// Moves `folder` into `bisync.tiers[target_tier_idx]`, removing duplicates from other tiers.
+    pub fn set_folder_fixed_tier(&mut self, folder: &str, target_tier_idx: usize) {
+        let clean = folder.trim().replace('\\', "/").trim_matches('/').to_string();
+        if clean.is_empty() {
+            return;
+        }
+        while self.bisync.tiers.len() <= target_tier_idx {
+            let next_num = self.bisync.tiers.len() + 1;
+            self.bisync.tiers.push(BisyncTier {
+                name: format!("tier{}", next_num),
+                interval_minutes: 60,
+                folders: Vec::new(),
+            });
+        }
+        for tier in &mut self.bisync.tiers {
+            tier.folders.retain(|f| !f.eq_ignore_ascii_case(&clean));
+        }
+        self.bisync.tiers[target_tier_idx].folders.push(clean);
     }
 }

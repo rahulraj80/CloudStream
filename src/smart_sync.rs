@@ -44,6 +44,25 @@ impl SmartTier {
         }
     }
 
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Tier0Hot => "tier0",
+            Self::Tier1Warm => "tier1",
+            Self::Tier2Cool => "tier2",
+            Self::Tier3Cold => "tier3",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "tier0" | "hot" => Some(Self::Tier0Hot),
+            "tier1" | "warm" => Some(Self::Tier1Warm),
+            "tier2" | "cool" => Some(Self::Tier2Cool),
+            "tier3" | "cold" => Some(Self::Tier3Cold),
+            _ => None,
+        }
+    }
+
     pub fn interval_minutes(self, cfg: &SmartSyncConfig) -> u64 {
         match self {
             Self::Tier0Hot => cfg.tier0_minutes.max(1),
@@ -138,6 +157,11 @@ impl SmartActivityLedger {
     }
 
     pub fn compute_tier(&self, folder: &str, smart_cfg: &SmartSyncConfig) -> SmartTier {
+        if let Some(pin_key) = smart_cfg.pinned_tier_key(folder) {
+            if let Some(pinned) = SmartTier::from_key(pin_key) {
+                return pinned;
+            }
+        }
         let now = Utc::now();
         let Some(entry) = self.folders.get(folder) else {
             return SmartTier::Tier1Warm;

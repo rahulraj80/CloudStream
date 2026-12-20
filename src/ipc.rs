@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, BisyncTier, PerformanceProfile, SyncMode, ThermalPolicy};
+use crate::config::{AppConfig, BisyncTier, PerformanceProfile, SyncMode, ThemePreference, ThermalPolicy};
 use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
 use crate::smart_sync::{FolderActivity, SmartActivityLedger};
 use anyhow::{anyhow, Result};
@@ -43,6 +43,28 @@ pub enum UiAction {
     ClearLogs,
     AddFolder { folder: String, tier_idx: usize },
     RemoveFolder { folder: String },
+    UpdateSmartSchedule {
+        tier0_minutes: u64,
+        tier1_minutes: u64,
+        tier2_minutes: u64,
+        tier3_minutes: u64,
+        hot_window_hours: i64,
+        warm_window_hours: i64,
+        cool_window_days: i64,
+    },
+    UpdateFixedTiers {
+        tiers: Vec<BisyncTier>,
+    },
+    SetFolderSmartPin {
+        folder: String,
+        tier_key: Option<String>,
+    },
+    SetFolderFixedTier {
+        folder: String,
+        tier_idx: usize,
+    },
+    SetTheme(ThemePreference),
+    SaveAppSettings(AppConfig),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,8 +369,172 @@ fn apply_action(
                 for t in &mut c.bisync.tiers {
                     t.folders.retain(|f| !f.eq_ignore_ascii_case(&folder));
                 }
+                c.smart_sync.set_pinned_tier(&folder, None);
             }
             persist_config(cfg, cfg_path, state)
+        }
+        UiAction::UpdateSmartSchedule {
+            tier0_minutes,
+            tier1_minutes,
+            tier2_minutes,
+            tier3_minutes,
+            hot_window_hours,
+            warm_window_hours,
+            cool_window_days,
+        } => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.smart_sync.tier0_minutes = tier0_minutes.max(1);
+                c.smart_sync.tier1_minutes = tier1_minutes.max(5);
+                c.smart_sync.tier2_minutes = tier2_minutes.max(15);
+                c.smart_sync.tier3_minutes = tier3_minutes.max(60);
+                c.smart_sync.hot_window_hours = hot_window_hours.max(1);
+                c.smart_sync.warm_window_hours = warm_window_hours.max(c.smart_sync.hot_window_hours);
+                c.smart_sync.cool_window_days = cool_window_days.max(1);
+            }
+            state
+                .lock()
+                .unwrap()
+                .push_log("Updated Smart Sync tier intervals & activity windows (applied live).");
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = "Smart Sync schedule saved and applied live.".into();
+            }
+            resp
+        }
+        UiAction::UpdateFixedTiers { tiers } => {
+            {
+                let mut c = cfg.lock().unwrap();
+                let mut cleaned: Vec<BisyncTier> = tiers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, mut t)| {
+                        let name = t.name.trim().to_string();
+                        t.name = if name.is_empty() {
+                            format!("tier{}", i + 1)
+                        } else {
+                            name
+                        };
+                        t.interval_minutes = t.interval_minutes.max(5);
+                        t
+                    })
+                    .collect();
+                if cleaned.is_empty() {
+                    cleaned.push(BisyncTier {
+                        name: "tier1".into(),
+                        interval_minutes: 30,
+                        folders: Vec::new(),
+                    });
+                }
+                c.bisync.tiers = cleaned;
+            }
+            state
+                .lock()
+                .unwrap()
+                .push_log("Updated Scheduled Sync tier intervals (applied live).");
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = "Scheduled Sync tier intervals saved and applied live.".into();
+            }
+            resp
+        }
+        UiAction::SetFolderSmartPin { folder, tier_key } => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.smart_sync.set_pinned_tier(&folder, tier_key.clone());
+            }
+            let desc = tier_key
+                .as_deref()
+                .unwrap_or("Auto (Smart)");
+            state
+                .lock()
+                .unwrap()
+                .push_log(format!("Set Smart Tier for '{}' -> {}", folder, desc));
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = format!("Updated '{}' tier to {}.", folder, desc);
+            }
+            resp
+        }
+        UiAction::SetFolderFixedTier { folder, tier_idx } => {
+            let tier_name = {
+                let mut c = cfg.lock().unwrap();
+                c.set_folder_fixed_tier(&folder, tier_idx);
+                c.bisync
+                    .tiers
+                    .get(tier_idx)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| format!("tier{}", tier_idx + 1))
+            };
+            state
+                .lock()
+                .unwrap()
+                .push_log(format!("Moved '{}' to fixed tier '{}'.", folder, tier_name));
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = format!("Moved '{}' to '{}'.", folder, tier_name);
+            }
+            resp
+        }
+        UiAction::SetTheme(theme) => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.ui.theme = theme;
+            }
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = format!("Theme set to {:?}.", theme);
+            }
+            resp
+        }
+        UiAction::SaveAppSettings(new_cfg) => {
+            let restart_needed = {
+                let mut c = cfg.lock().unwrap();
+                let need_restart = c.rclone.binary_path != new_cfg.rclone.binary_path
+                    || c.rclone.config_path != new_cfg.rclone.config_path
+                    || c.rclone.remote_name != new_cfg.rclone.remote_name
+                    || c.rclone.rcd_port != new_cfg.rclone.rcd_port
+                    || c.winfsp.enabled != new_cfg.winfsp.enabled
+                    || c.winfsp.drive_letter != new_cfg.winfsp.drive_letter
+                    || c.winfsp.volume_name != new_cfg.winfsp.volume_name
+                    || c.winfsp.network_mode != new_cfg.winfsp.network_mode
+                    || c.winfsp.vfs_cache_max_size != new_cfg.winfsp.vfs_cache_max_size
+                    || c.winfsp.vfs_cache_max_age != new_cfg.winfsp.vfs_cache_max_age
+                    || c.winfsp.vfs_read_chunk_size != new_cfg.winfsp.vfs_read_chunk_size
+                    || c.winfsp.cache_dir != new_cfg.winfsp.cache_dir
+                    || c.cfapi.enabled != new_cfg.cfapi.enabled
+                    || c.cfapi.sync_root_path != new_cfg.cfapi.sync_root_path
+                    || c.cfapi.upload_watcher_enabled != new_cfg.cfapi.upload_watcher_enabled
+                    || c.thermal.drive_index != new_cfg.thermal.drive_index;
+
+                // Preserve live schedule/tiers/performance/thermal-policy owned by dedicated tabs
+                c.rclone = new_cfg.rclone;
+                c.winfsp = new_cfg.winfsp;
+                c.cfapi.enabled = new_cfg.cfapi.enabled;
+                c.cfapi.sync_root_path = new_cfg.cfapi.sync_root_path;
+                c.cfapi.upload_watcher_enabled = new_cfg.cfapi.upload_watcher_enabled;
+                c.cfapi.upload_debounce_secs = new_cfg.cfapi.upload_debounce_secs.max(2);
+                c.bisync.enabled = new_cfg.bisync.enabled;
+                c.bisync.offline_root = new_cfg.bisync.offline_root;
+                c.thermal.drive_index = new_cfg.thermal.drive_index;
+                c.thermal.poll_interval_secs = new_cfg.thermal.poll_interval_secs.max(3);
+                c.thermal.max_composite_temp_c = new_cfg.thermal.max_composite_temp_c.clamp(45, 85);
+                need_restart
+            };
+            state.lock().unwrap().push_log(if restart_needed {
+                "Saved settings to cloudstream.toml (restart CloudStream to apply mount/engine changes)."
+            } else {
+                "Saved settings to cloudstream.toml (applied live)."
+            });
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = if restart_needed {
+                    "Settings saved! Restart CloudStream from the tray to apply mount/engine changes.".into()
+                } else {
+                    "Settings saved and applied live.".into()
+                };
+            }
+            resp
         }
     }
 }

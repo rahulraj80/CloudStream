@@ -58,6 +58,15 @@ enum Commands {
         /// Open directly to the About & Links tab
         #[arg(long)]
         about: bool,
+        /// Optional starting tab: dashboard, telemetry, smart, perf, settings, logs, about
+        #[arg(long)]
+        tab: Option<String>,
+        /// Optional temporary theme override: dark, light, system
+        #[arg(long)]
+        theme: Option<String>,
+        /// Hidden demo mode with anonymized sample state for documentation screenshots
+        #[arg(long, hide = true)]
+        demo: bool,
     },
     /// Generate or display the default cloudstream.toml configuration file
     InitConfig,
@@ -425,18 +434,24 @@ fn main() -> Result<()> {
             }
         },
 
-        Commands::Ui { about } => {
-            let _ui_guard = match acquire_named_lock("CloudStreamUiSingleInstance") {
-                Some(g) => g,
-                None => {
-                    focus_existing_ui_window();
-                    return Ok(());
-                }
-            };
-            detach_console_if_gui();
-            let cfg = AppConfig::load_or_create(&cfg_path)?;
-            let ipc_port = ipc::ipc_port_for(&cfg);
-            let _ = gui::launch_gui(cfg_path, ipc_port, about);
+        Commands::Ui { about, tab, theme, demo } => {
+            if !demo {
+                let _ui_guard = match acquire_named_lock("CloudStreamUiSingleInstance") {
+                    Some(g) => g,
+                    None => {
+                        focus_existing_ui_window();
+                        return Ok(());
+                    }
+                };
+                detach_console_if_gui();
+                let cfg = AppConfig::load_or_create(&cfg_path)?;
+                let ipc_port = ipc::ipc_port_for(&cfg);
+                let start_tab = if about { Some("about".to_string()) } else { tab };
+                let _ = gui::launch_gui(cfg_path, ipc_port, start_tab, theme, false);
+            } else {
+                let start_tab = if about { Some("about".to_string()) } else { tab };
+                let _ = gui::launch_gui(cfg_path, 0, start_tab, theme, true);
+            }
         }
 
         Commands::Run {

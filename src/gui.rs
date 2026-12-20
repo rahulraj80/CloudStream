@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, PerformanceProfile, SyncMode, ThermalPolicy};
+use crate::config::{
+    app_local_data_dir, AppConfig, BisyncTier, PerformanceProfile, SmartSyncConfig, SyncMode,
+    ThemePreference, ThermalPolicy,
+};
 use crate::ipc::{IpcClient, UiAction, UiSnapshot};
 use crate::scheduler::RuntimeState;
 use crate::smart_sync::{SmartActivityLedger, SmartTier};
@@ -28,20 +31,121 @@ const URL_RCLONE: &str = "https://rclone.org";
 const URL_WINFSP: &str = "https://winfsp.dev";
 const URL_EGUI: &str = "https://www.egui.rs";
 
-// Modern Slate-Dark Palette
-const BG_CANVAS: Color32 = Color32::from_rgb(11, 17, 30);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(15, 23, 40);
-const BG_CARD: Color32 = Color32::from_rgb(22, 32, 51);
-const BG_NAV_ACTIVE: Color32 = Color32::from_rgb(22, 46, 72);
-const BG_NAV_HOVER: Color32 = Color32::from_rgb(28, 41, 66);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(41, 56, 82);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const ACCENT_CORAL: Color32 = Color32::from_rgb(251, 113, 133);
-const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    is_dark: bool,
+    bg_canvas: Color32,
+    bg_sidebar: Color32,
+    bg_card: Color32,
+    bg_chart: Color32,
+    bg_nav_active: Color32,
+    bg_nav_hover: Color32,
+    bg_toast: Color32,
+    border_subtle: Color32,
+    grid_line: Color32,
+    btn_inactive_bg: Color32,
+    btn_inactive_stroke: Color32,
+    btn_hover_bg: Color32,
+    btn_hover_stroke: Color32,
+    accent_cyan: Color32,
+    accent_emerald: Color32,
+    accent_amber: Color32,
+    accent_coral: Color32,
+    accent_violet: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    text_muted: Color32,
+    text_on_accent: Color32,
+}
+
+impl ThemePalette {
+    fn dark() -> Self {
+        Self {
+            is_dark: true,
+            bg_canvas: Color32::from_rgb(11, 17, 30),
+            bg_sidebar: Color32::from_rgb(15, 23, 40),
+            bg_card: Color32::from_rgb(22, 32, 51),
+            bg_chart: Color32::from_rgb(12, 18, 30),
+            bg_nav_active: Color32::from_rgb(22, 46, 72),
+            bg_nav_hover: Color32::from_rgb(28, 41, 66),
+            bg_toast: Color32::from_rgb(20, 48, 66),
+            border_subtle: Color32::from_rgb(41, 56, 82),
+            grid_line: Color32::from_rgb(30, 41, 59),
+            btn_inactive_bg: Color32::from_rgb(30, 41, 61),
+            btn_inactive_stroke: Color32::from_rgb(64, 84, 118),
+            btn_hover_bg: Color32::from_rgb(43, 59, 86),
+            btn_hover_stroke: Color32::from_rgb(88, 114, 156),
+            accent_cyan: Color32::from_rgb(56, 189, 248),
+            accent_emerald: Color32::from_rgb(52, 211, 153),
+            accent_amber: Color32::from_rgb(251, 191, 36),
+            accent_coral: Color32::from_rgb(251, 113, 133),
+            accent_violet: Color32::from_rgb(167, 139, 250),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_secondary: Color32::from_rgb(203, 213, 225),
+            text_muted: Color32::from_rgb(148, 163, 184),
+            text_on_accent: Color32::from_rgb(9, 13, 22),
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            is_dark: false,
+            bg_canvas: Color32::from_rgb(244, 247, 251),
+            bg_sidebar: Color32::from_rgb(233, 240, 248),
+            bg_card: Color32::from_rgb(255, 255, 255),
+            bg_chart: Color32::from_rgb(248, 250, 252),
+            bg_nav_active: Color32::from_rgb(219, 234, 254),
+            bg_nav_hover: Color32::from_rgb(226, 232, 240),
+            bg_toast: Color32::from_rgb(224, 242, 254),
+            border_subtle: Color32::from_rgb(203, 213, 225),
+            grid_line: Color32::from_rgb(226, 232, 240),
+            btn_inactive_bg: Color32::from_rgb(241, 245, 249),
+            btn_inactive_stroke: Color32::from_rgb(148, 163, 184),
+            btn_hover_bg: Color32::from_rgb(226, 232, 240),
+            btn_hover_stroke: Color32::from_rgb(100, 116, 139),
+            accent_cyan: Color32::from_rgb(2, 132, 199),
+            accent_emerald: Color32::from_rgb(5, 150, 105),
+            accent_amber: Color32::from_rgb(217, 119, 6),
+            accent_coral: Color32::from_rgb(225, 29, 72),
+            accent_violet: Color32::from_rgb(124, 58, 237),
+            text_primary: Color32::from_rgb(15, 23, 42),
+            text_secondary: Color32::from_rgb(51, 65, 85),
+            text_muted: Color32::from_rgb(100, 116, 139),
+            text_on_accent: Color32::WHITE,
+        }
+    }
+}
+
+fn detect_system_dark_mode(ctx: &egui::Context) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut data: u32 = 0;
+        let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut data as *mut u32 as *mut std::ffi::c_void),
+                Some(&mut data_size),
+            )
+        };
+        if status.is_ok() {
+            return data == 0;
+        }
+    }
+    ctx.system_theme() != Some(egui::Theme::Light)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -49,8 +153,16 @@ enum Tab {
     Telemetry,
     SmartSync,
     PerformanceThermal,
-    SettingsLogs,
+    Settings,
+    Logs,
     About,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TierFilter {
+    All,
+    Smart(SmartTier),
+    Fixed(usize),
 }
 
 pub struct CloudStreamGui {
@@ -59,11 +171,24 @@ pub struct CloudStreamGui {
     daemon_connected: bool,
     last_refresh: Instant,
     cfg_path: PathBuf,
+    logs_dir: PathBuf,
     logo_tex: egui::TextureHandle,
     rclone_version: String,
     tab: Tab,
+    theme_pref: ThemePreference,
+    applied_dark: Option<bool>,
+    // Smart Sync & Folders UI state
     new_folder_input: String,
     new_folder_tier: usize,
+    folder_search: String,
+    tier_filter: TierFilter,
+    smart_draft: SmartSyncConfig,
+    smart_dirty: bool,
+    fixed_tiers_draft: Vec<BisyncTier>,
+    fixed_dirty: bool,
+    // Settings UI draft state
+    settings_draft: AppConfig,
+    settings_dirty: bool,
     toast_msg: Option<String>,
 }
 
@@ -120,7 +245,111 @@ fn detect_rclone_version(binary_path: &str) -> String {
     }
 }
 
-pub fn launch_gui(cfg_path: PathBuf, ipc_port: u16, open_about: bool) -> Result<()> {
+fn build_demo_snapshot() -> UiSnapshot {
+    use crate::smart_sync::FolderActivity;
+    use crate::thermal::SsdThermalReading;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use std::collections::HashMap;
+
+    let mut cfg = AppConfig::default_for_current_user();
+    cfg.rclone.binary_path = r"C:\Program Files\rclone\rclone.exe".into();
+    cfg.rclone.config_path = r"C:\Users\Alex\AppData\Roaming\rclone\rclone.conf".into();
+    cfg.cfapi.sync_root_path = r"C:\Users\Alex\CloudStream".into();
+    cfg.bisync.offline_root = r"C:\Users\Alex\CloudStream_Offline".into();
+    cfg.winfsp.drive_letter = "O:".into();
+    cfg.winfsp.vfs_cache_max_size = "1G".into();
+    cfg.bisync.tiers = vec![
+        BisyncTier {
+            name: "tier1".into(),
+            interval_minutes: 30,
+            folders: vec![
+                "Documents/ActiveProject".into(),
+                "Notes/DailyJournal".into(),
+                "Design/BrandAssets".into(),
+                "Projects/CloudStream".into(),
+            ],
+        },
+        BisyncTier {
+            name: "tier2".into(),
+            interval_minutes: 120,
+            folders: vec![
+                "Finance/Receipts".into(),
+                "Reference/Specifications".into(),
+                "Archives/2025_Backup".into(),
+            ],
+        },
+    ];
+    cfg.smart_sync.set_pinned_tier("Design/BrandAssets", Some("tier0".into()));
+
+    let mut st = RuntimeState::from_config(&cfg);
+    st.rcd_online = true;
+    st.winfsp_mounted = true;
+    st.cfapi_connected = false;
+    st.live_read_mb_s = 1.4;
+    st.live_write_mb_s = 0.6;
+    st.latest_thermal = Some(SsdThermalReading {
+        source: "nvme_smart".into(),
+        timestamp_utc: Utc::now(),
+        composite_temp_c: 36,
+        sensors_c: vec![36, 48],
+        peak_temp_c: 48,
+        warning_threshold_c: Some(81),
+        critical_threshold_c: Some(82),
+        critical_warning: Some(0),
+        available_spare_pct: Some(100),
+        percentage_used: Some(17),
+        power_on_hours: Some(19414),
+        unsafe_shutdowns: Some(12),
+        media_errors: Some(0),
+        total_bytes_read: None,
+        total_bytes_written: None,
+    });
+    st.push_log(format!("CloudStream v{} started (headless tray + daemon).", env!("CARGO_PKG_VERSION")));
+    st.push_log("rclone rcd online on 127.0.0.1:55721 (remote: onedrive).");
+    st.push_log("WinFsp virtual drive mounted on O: (network-mode, VFS cache cap 1G).");
+    st.push_log("Smart Sync passive watcher active (0% idle CPU / 0 idle disk IOPS).");
+    st.push_log("Smart Sync [Tier 0 (Hot)] synced 'Documents/ActiveProject' cleanly.");
+    st.push_log("SSD Thermal Guard: Cool (NAND 36°C / Ctrl 48°C) — full chosen speed active.");
+
+    let now = Utc::now();
+    let mut folders = HashMap::new();
+    let samples = [
+        ("Documents/ActiveProject", 12 * 60, 4 * 60),
+        ("Design/BrandAssets", 28 * 60, 5 * 60),
+        ("Notes/DailyJournal", 6 * 3600, 18 * 60),
+        ("Projects/CloudStream", 18 * 3600, 22 * 60),
+        ("Finance/Receipts", 4 * 86400, 70 * 60),
+        ("Reference/Specifications", 9 * 86400, 95 * 60),
+        ("Archives/2025_Backup", 38 * 86400, 310 * 60),
+    ];
+    for (f, mod_s, sync_s) in samples {
+        folders.insert(
+            f.to_string(),
+            FolderActivity {
+                folder: f.to_string(),
+                last_modified_utc: Some(now - ChronoDuration::seconds(mod_s)),
+                last_synced_utc: Some(now - ChronoDuration::seconds(sync_s)),
+                recent_touches: 3,
+                has_pending_local_changes: false,
+            },
+        );
+    }
+
+    UiSnapshot {
+        config: cfg,
+        config_path: r"C:\Users\Alex\AppData\Roaming\CloudStream\cloudstream.toml".into(),
+        state: st,
+        ledger_folders: folders,
+    }
+}
+
+pub fn launch_gui(
+    cfg_path: PathBuf,
+    ipc_port: u16,
+    initial_tab_name: Option<String>,
+    theme_override: Option<String>,
+    demo_mode: bool,
+) -> Result<()> {
     let icon_rgba = include_bytes!("../assets/cloudstream_64.rgba").to_vec();
     let icon_data = Arc::new(egui::IconData {
         rgba: icon_rgba.clone(),
@@ -129,35 +358,53 @@ pub fn launch_gui(cfg_path: PathBuf, ipc_port: u16, open_about: bool) -> Result<
     });
 
     let ipc = IpcClient::new(ipc_port);
-    let (snap, daemon_connected) = match ipc.fetch_snapshot() {
-        Ok(s) => (s, true),
-        Err(_) => {
-            let cfg = AppConfig::load_or_create(&cfg_path).unwrap_or_else(|_| AppConfig::default_for_current_user());
-            let ledger = SmartActivityLedger::load_or_init(&cfg);
-            let mut st = RuntimeState::from_config(&cfg);
-            if let Ok(r) = crate::thermal::read_ssd_thermal(&cfg.thermal) {
-                st.latest_thermal = Some(r);
+    let (snap, daemon_connected) = if demo_mode {
+        (build_demo_snapshot(), true)
+    } else {
+        match ipc.fetch_snapshot() {
+            Ok(s) => (s, true),
+            Err(_) => {
+                let cfg = AppConfig::load_or_create(&cfg_path)
+                    .unwrap_or_else(|_| AppConfig::default_for_current_user());
+                let ledger = SmartActivityLedger::load_or_init(&cfg);
+                let mut st = RuntimeState::from_config(&cfg);
+                if let Ok(r) = crate::thermal::read_ssd_thermal(&cfg.thermal) {
+                    st.latest_thermal = Some(r);
+                }
+                (
+                    UiSnapshot {
+                        config: cfg,
+                        config_path: cfg_path.to_string_lossy().into_owned(),
+                        state: st,
+                        ledger_folders: ledger.folders,
+                    },
+                    false,
+                )
             }
-            (
-                UiSnapshot {
-                    config: cfg,
-                    config_path: cfg_path.to_string_lossy().into_owned(),
-                    state: st,
-                    ledger_folders: ledger.folders,
-                },
-                false,
-            )
         }
     };
 
-    let rclone_version = detect_rclone_version(&snap.config.rclone.binary_path);
+    let rclone_version = if demo_mode {
+        "rclone v1.73.5".into()
+    } else {
+        detect_rclone_version(&snap.config.rclone.binary_path)
+    };
+    let init_theme = match theme_override.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("light") => ThemePreference::Light,
+        Some("dark") => ThemePreference::Dark,
+        Some("system") => ThemePreference::System,
+        _ => snap.config.ui.theme,
+    };
+    let init_smart = snap.config.smart_sync.clone();
+    let init_tiers = snap.config.bisync.tiers.clone();
+    let init_settings = snap.config.clone();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("CloudStream v{}", env!("CARGO_PKG_VERSION")))
             .with_icon(icon_data)
-            .with_inner_size([980.0, 650.0])
-            .with_min_inner_size([820.0, 540.0]),
+            .with_inner_size([1020.0, 680.0])
+            .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
 
@@ -165,29 +412,71 @@ pub fn launch_gui(cfg_path: PathBuf, ipc_port: u16, open_about: bool) -> Result<
         "CloudStream",
         options,
         Box::new(move |cc| {
-            configure_theme(&cc.egui_ctx);
+            let is_dark = match init_theme {
+                ThemePreference::Dark => true,
+                ThemePreference::Light => false,
+                ThemePreference::System => detect_system_dark_mode(&cc.egui_ctx),
+            };
+            let pal = if is_dark {
+                ThemePalette::dark()
+            } else {
+                ThemePalette::light()
+            };
+            configure_theme(&cc.egui_ctx, &pal);
+
             let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
             let logo_tex = cc.egui_ctx.load_texture(
                 "cloudstream_logo",
                 logo_img,
                 egui::TextureOptions::LINEAR,
             );
-            let initial_tab = if open_about {
-                Tab::About
+            let initial_tab = match initial_tab_name
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("telemetry") => Tab::Telemetry,
+                Some("smart") | Some("smartsync") => Tab::SmartSync,
+                Some("perf") | Some("thermal") => Tab::PerformanceThermal,
+                Some("settings") => Tab::Settings,
+                Some("logs") => Tab::Logs,
+                Some("about") => Tab::About,
+                _ => Tab::Dashboard,
+            };
+            let (display_cfg_path, display_logs_dir) = if demo_mode {
+                (
+                    PathBuf::from(r"C:\Users\Alex\AppData\Roaming\CloudStream\cloudstream.toml"),
+                    PathBuf::from(r"C:\Users\Alex\AppData\Local\CloudStream\logs"),
+                )
             } else {
-                Tab::Dashboard
+                (cfg_path, app_local_data_dir().join("logs"))
             };
             Ok(Box::new(CloudStreamGui {
                 ipc,
                 snap,
                 daemon_connected,
-                last_refresh: Instant::now(),
-                cfg_path,
+                last_refresh: if demo_mode {
+                    Instant::now() + Duration::from_secs(3600)
+                } else {
+                    Instant::now()
+                },
+                cfg_path: display_cfg_path,
+                logs_dir: display_logs_dir,
                 logo_tex,
                 rclone_version,
                 tab: initial_tab,
+                theme_pref: init_theme,
+                applied_dark: Some(is_dark),
                 new_folder_input: String::new(),
                 new_folder_tier: 0,
+                folder_search: String::new(),
+                tier_filter: TierFilter::All,
+                smart_draft: init_smart,
+                smart_dirty: false,
+                fixed_tiers_draft: init_tiers,
+                fixed_dirty: false,
+                settings_draft: init_settings,
+                settings_dirty: false,
                 toast_msg: None,
             }))
         }),
@@ -195,43 +484,60 @@ pub fn launch_gui(cfg_path: PathBuf, ipc_port: u16, open_about: bool) -> Result<
     .map_err(|e| anyhow::anyhow!("eframe GUI exited with error: {}", e))
 }
 
-fn configure_theme(ctx: &egui::Context) {
+fn configure_theme(ctx: &egui::Context, p: &ThemePalette) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(11.0, 6.0);
     ctx.set_style(style);
 
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_CANVAS;
-    visuals.window_fill = BG_CANVAS;
-    visuals.extreme_bg_color = Color32::from_rgb(9, 13, 22);
-    visuals.faint_bg_color = BG_CARD;
-    visuals.hyperlink_color = ACCENT_CYAN;
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 61);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(47, 63, 92));
+    let mut visuals = if p.is_dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = p.bg_canvas;
+    visuals.window_fill = p.bg_canvas;
+    visuals.extreme_bg_color = p.bg_chart;
+    visuals.faint_bg_color = p.bg_card;
+    visuals.hyperlink_color = p.accent_cyan;
+    visuals.widgets.noninteractive.bg_fill = p.bg_card;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.inactive.bg_fill = p.btn_inactive_bg;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.btn_inactive_stroke);
     visuals.widgets.inactive.rounding = Rounding::same(7.0);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 59, 86);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(71, 95, 135));
+    visuals.widgets.hovered.bg_fill = p.btn_hover_bg;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.btn_hover_stroke);
     visuals.widgets.hovered.rounding = Rounding::same(7.0);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(28, 78, 128);
+    visuals.widgets.active.bg_fill = if p.is_dark {
+        Color32::from_rgb(28, 78, 128)
+    } else {
+        Color32::from_rgb(186, 230, 253)
+    };
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.active.rounding = Rounding::same(7.0);
-    visuals.selection.bg_fill = Color32::from_rgb(14, 116, 144);
+    visuals.selection.bg_fill = if p.is_dark {
+        Color32::from_rgb(14, 116, 144)
+    } else {
+        Color32::from_rgb(186, 230, 253)
+    };
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.text_primary);
     ctx.set_visuals(visuals);
 }
 
-fn card_frame() -> egui::Frame {
+fn card_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(Rounding::same(10.0))
         .inner_margin(egui::Margin::same(14.0))
 }
 
-fn pill(ui: &mut egui::Ui, label: &str, color: Color32) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+fn pill(ui: &mut egui::Ui, label: &str, color: Color32, is_dark: bool) {
+    let alpha = if is_dark { 28 } else { 22 };
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
     egui::Frame::none()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, color))
@@ -242,23 +548,141 @@ fn pill(ui: &mut egui::Ui, label: &str, color: Color32) {
         });
 }
 
+fn status_dot_label(
+    ui: &mut egui::Ui,
+    dot_color: Color32,
+    title: &str,
+    state_text: &str,
+    p: &ThemePalette,
+) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.2, dot_color);
+        ui.label(RichText::new(title).size(13.5).strong().color(p.text_primary));
+        ui.label(RichText::new("·").size(12.5).color(p.text_muted));
+        ui.label(RichText::new(state_text).size(12.0).strong().color(dot_color));
+    });
+}
+
+fn cta_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    accent: Color32,
+    active: bool,
+    p: &ThemePalette,
+) -> egui::Response {
+    if active {
+        ui.add(
+            egui::Button::new(RichText::new(label).size(12.5).strong().color(p.text_on_accent))
+                .fill(accent)
+                .stroke(Stroke::new(1.0_f32, accent))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(148.0, 31.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        let tint = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            if p.is_dark { 26 } else { 20 },
+        );
+        ui.add(
+            egui::Button::new(RichText::new(label).size(12.5).strong().color(accent))
+                .fill(tint)
+                .stroke(Stroke::new(1.2_f32, accent))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(148.0, 31.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+}
+
+fn mode_toggle_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    p: &ThemePalette,
+) -> egui::Response {
+    let btn = if selected {
+        egui::Button::new(RichText::new(label).size(13.0).strong().color(p.text_on_accent))
+            .fill(p.accent_cyan)
+            .stroke(Stroke::new(1.5_f32, p.accent_cyan))
+            .rounding(Rounding::same(7.0))
+            .min_size(Vec2::new(0.0, 32.0))
+    } else {
+        egui::Button::new(RichText::new(label).size(13.0).color(p.text_primary))
+            .fill(p.btn_inactive_bg)
+            .stroke(Stroke::new(1.2_f32, p.btn_inactive_stroke))
+            .rounding(Rounding::same(7.0))
+            .min_size(Vec2::new(0.0, 32.0))
+    };
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn filter_chip_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    color: Color32,
+    p: &ThemePalette,
+) -> egui::Response {
+    let btn = if selected {
+        egui::Button::new(RichText::new(label).size(11.5).strong().color(p.text_on_accent))
+            .fill(color)
+            .stroke(Stroke::new(1.2_f32, color))
+            .rounding(Rounding::same(12.0))
+    } else {
+        egui::Button::new(RichText::new(label).size(11.5).color(p.text_secondary))
+            .fill(p.btn_inactive_bg)
+            .stroke(Stroke::new(1.0_f32, p.btn_inactive_stroke))
+            .rounding(Rounding::same(12.0))
+    };
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+impl CloudStreamGui {
+    fn palette(&self, ctx: &egui::Context) -> ThemePalette {
+        let is_dark = match self.theme_pref {
+            ThemePreference::Dark => true,
+            ThemePreference::Light => false,
+            ThemePreference::System => detect_system_dark_mode(ctx),
+        };
+        if is_dark {
+            ThemePalette::dark()
+        } else {
+            ThemePalette::light()
+        }
+    }
+
+    fn apply_theme_if_needed(&mut self, ctx: &egui::Context) -> ThemePalette {
+        let pal = self.palette(ctx);
+        if self.applied_dark != Some(pal.is_dark) {
+            configure_theme(ctx, &pal);
+            self.applied_dark = Some(pal.is_dark);
+        }
+        pal
+    }
+}
+
 impl eframe::App for CloudStreamGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Refresh live state from headless daemon every 2 seconds while window is open.
-        // Closing ('X') or clicking "Minimize to Tray" exits this UI process completely -> 0.0% CPU!
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh_from_daemon();
         }
         ctx.request_repaint_after(Duration::from_secs(2));
 
+        let p = self.apply_theme_if_needed(ctx);
+
         // Left Sidebar Navigation
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(226.0)
+            .exact_width(228.0)
             .frame(
                 egui::Frame::none()
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(egui::Margin::same(14.0)),
             )
             .show(ctx, |ui| {
@@ -275,74 +699,134 @@ impl eframe::App for CloudStreamGui {
                             RichText::new("CloudStream")
                                 .size(19.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(p.text_primary),
                         );
                         ui.label(
                             RichText::new(format!("v{}  •  Native Engine", env!("CARGO_PKG_VERSION")))
                                 .size(11.0)
-                                .color(ACCENT_CYAN),
+                                .color(p.accent_cyan),
                         );
                     });
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 let nav_items = [
                     (Tab::Dashboard, "Overview"),
                     (Tab::Telemetry, "Temp & Throughput"),
                     (Tab::SmartSync, "Smart Sync & Folders"),
                     (Tab::PerformanceThermal, "Speed & Thermal Guard"),
-                    (Tab::SettingsLogs, "Settings & Logs"),
+                    (Tab::Settings, "Settings"),
+                    (Tab::Logs, "Logs"),
                     (Tab::About, "About & Links"),
                 ];
                 for (t, label) in nav_items {
-                    if draw_nav_item(ui, t, label, self.tab == t) {
+                    if draw_nav_item(ui, t, label, self.tab == t, &p) {
                         self.tab = t;
                     }
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     // Subtle Web Links Footer
                     ui.horizontal(|ui| {
                         let gh = ui.add(
-                            egui::Label::new(RichText::new("GitHub ↗").size(11.0).color(ACCENT_CYAN))
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new("GitHub ↗").size(11.0).color(p.accent_cyan),
+                            )
+                            .sense(Sense::click()),
                         );
                         if gh.clicked() {
                             open_path_in_shell(URL_REPO);
                         }
                         gh.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                        ui.label(RichText::new("•").size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("•").size(11.0).color(p.text_muted));
 
                         let docs = ui.add(
-                            egui::Label::new(RichText::new("Guide ↗").size(11.0).color(TEXT_MUTED))
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new("Guide ↗").size(11.0).color(p.text_muted),
+                            )
+                            .sense(Sense::click()),
                         );
                         if docs.clicked() {
                             open_path_in_shell(URL_DOCS);
                         }
                         docs.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                        ui.label(RichText::new("•").size(11.0).color(TEXT_MUTED));
-                        ui.label(RichText::new("Apache-2.0").size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("•").size(11.0).color(p.text_muted));
+                        ui.label(RichText::new("Apache-2.0").size(11.0).color(p.text_muted));
                     });
+
+                    ui.add_space(8.0);
+
+                    // Bottom-Left Dark / Light / System Theme Toggle (compact fixed-height row)
+                    egui::Frame::none()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(3.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.horizontal(|ui| {
+                                let modes = [
+                                    (ThemePreference::Dark, "Dark", "Always use Dark theme"),
+                                    (ThemePreference::Light, "Light", "Always use Light theme"),
+                                    (ThemePreference::System, "System", "Follow OS Dark/Light theme"),
+                                ];
+                                for (pref, lbl, tip) in modes {
+                                    let active = self.theme_pref == pref;
+                                    let btn = if active {
+                                        egui::Button::new(
+                                            RichText::new(lbl)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.text_on_accent),
+                                        )
+                                        .fill(p.accent_cyan)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(62.0, 24.0))
+                                    } else {
+                                        egui::Button::new(
+                                            RichText::new(lbl).size(11.5).color(p.text_muted),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(62.0, 24.0))
+                                    };
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(tip)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if self.theme_pref != pref {
+                                            self.theme_pref = pref;
+                                            self.applied_dark = None;
+                                            self.dispatch(UiAction::SetTheme(pref), false);
+                                        }
+                                    }
+                                }
+                            });
+                        });
 
                     ui.add_space(8.0);
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Minimize to Tray").size(12.5).color(TEXT_MUTED),
+                                RichText::new("Minimize to Tray")
+                                    .size(12.5)
+                                    .color(p.text_secondary),
                             )
-                            .min_size(Vec2::new(196.0, 30.0)),
+                            .min_size(Vec2::new(198.0, 29.0)),
                         )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        // Exit UI process cleanly so OS immediately frees 100% of OpenGL CPU & RAM;
-                        // background daemon + systray stay active at 0.0% CPU!
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.add_space(8.0);
@@ -352,29 +836,29 @@ impl eframe::App for CloudStreamGui {
                         let (temp_str, col) = match &st.latest_thermal {
                             Some(r) => {
                                 let c = match st.thermal_override {
-                                    ThermalOverrideState::Cool => ACCENT_EMERALD,
-                                    ThermalOverrideState::SoftThrottle => ACCENT_AMBER,
-                                    ThermalOverrideState::ThermalPause => ACCENT_CORAL,
+                                    ThermalOverrideState::Cool => p.accent_emerald,
+                                    ThermalOverrideState::SoftThrottle => p.accent_amber,
+                                    ThermalOverrideState::ThermalPause => p.accent_coral,
                                 };
                                 (format!("SSD: {}", r.compact_label()), c)
                             }
-                            None => ("SSD Temp: N/A".into(), TEXT_MUTED),
+                            None => ("SSD Temp: N/A".into(), p.text_muted),
                         };
-                        pill(ui, &temp_str, col);
-                        ui.add_space(6.0);
+                        pill(ui, &temp_str, col, p.is_dark);
+                        ui.add_space(5.0);
 
                         if !self.daemon_connected {
-                            pill(ui, "Daemon Offline", ACCENT_CORAL);
-                        } else if let Some(p) = st.pause_status_text() {
-                            pill(ui, &p, ACCENT_AMBER);
+                            pill(ui, "Daemon Offline", p.accent_coral, p.is_dark);
+                        } else if let Some(paused_lbl) = st.pause_status_text() {
+                            pill(ui, &paused_lbl, p.accent_amber, p.is_dark);
                         } else if st.is_syncing {
-                            pill(ui, "Syncing...", ACCENT_CYAN);
+                            pill(ui, "Syncing...", p.accent_cyan, p.is_dark);
                         } else {
                             let mode_lbl = match st.sync_mode {
                                 SyncMode::Smart => "Smart Sync Active",
                                 SyncMode::Scheduled => "Scheduled Active",
                             };
-                            pill(ui, mode_lbl, ACCENT_EMERALD);
+                            pill(ui, mode_lbl, p.accent_emerald, p.is_dark);
                         }
                     }
                 });
@@ -382,17 +866,17 @@ impl eframe::App for CloudStreamGui {
 
         // Main Content Canvas
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(20.0)))
+            .frame(egui::Frame::none().fill(p.bg_canvas).inner_margin(egui::Margin::same(20.0)))
             .show(ctx, |ui| {
                 if let Some(msg) = self.toast_msg.clone() {
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(20, 48, 66))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                        .fill(p.bg_toast)
+                        .stroke(Stroke::new(1.0_f32, p.accent_cyan))
                         .rounding(Rounding::same(7.0))
                         .inner_margin(egui::Margin::symmetric(12.0, 7.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(msg).color(ACCENT_CYAN).size(12.5));
+                                ui.label(RichText::new(msg).color(p.accent_cyan).size(12.5).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("×").clicked() {
                                         self.toast_msg = None;
@@ -404,12 +888,13 @@ impl eframe::App for CloudStreamGui {
                 }
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    Tab::Dashboard => self.render_dashboard(ui),
-                    Tab::Telemetry => self.render_telemetry(ui),
-                    Tab::SmartSync => self.render_smart_sync(ui),
-                    Tab::PerformanceThermal => self.render_perf_thermal(ui),
-                    Tab::SettingsLogs => self.render_settings_logs(ui),
-                    Tab::About => self.render_about(ui),
+                    Tab::Dashboard => self.render_dashboard(ui, &p),
+                    Tab::Telemetry => self.render_telemetry(ui, &p),
+                    Tab::SmartSync => self.render_smart_sync(ui, &p),
+                    Tab::PerformanceThermal => self.render_perf_thermal(ui, &p),
+                    Tab::Settings => self.render_settings(ui, &p),
+                    Tab::Logs => self.render_logs(ui, &p),
+                    Tab::About => self.render_about(ui, &p),
                 });
             });
     }
@@ -420,6 +905,15 @@ impl CloudStreamGui {
         self.last_refresh = Instant::now();
         match self.ipc.fetch_snapshot() {
             Ok(s) => {
+                if !self.smart_dirty {
+                    self.smart_draft = s.config.smart_sync.clone();
+                }
+                if !self.fixed_dirty {
+                    self.fixed_tiers_draft = s.config.bisync.tiers.clone();
+                }
+                if !self.settings_dirty {
+                    self.settings_draft = s.config.clone();
+                }
                 self.snap = s;
                 self.daemon_connected = true;
             }
@@ -444,12 +938,12 @@ impl CloudStreamGui {
         }
     }
 
-    fn render_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Overview").size(22.0).strong().color(TEXT_PRIMARY));
+    fn render_dashboard(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.label(RichText::new("Overview").size(22.0).strong().color(p.text_primary));
         ui.label(
             RichText::new("Lightweight cloud streaming, adaptive offline sync, and real-time SSD thermal protection.")
                 .size(12.5)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
         );
         ui.add_space(14.0);
 
@@ -459,16 +953,16 @@ impl CloudStreamGui {
         // Top Row: SSD Thermal Health + Sync Controls
         ui.columns(2, |cols| {
             // Card 1: SSD Thermal & Health
-            card_frame().show(&mut cols[0], |ui| {
+            card_frame(p).show(&mut cols[0], |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("SSD Thermal & Health").size(15.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let col = match st.thermal_override {
-                            ThermalOverrideState::Cool => ACCENT_EMERALD,
-                            ThermalOverrideState::SoftThrottle => ACCENT_AMBER,
-                            ThermalOverrideState::ThermalPause => ACCENT_CORAL,
+                            ThermalOverrideState::Cool => p.accent_emerald,
+                            ThermalOverrideState::SoftThrottle => p.accent_amber,
+                            ThermalOverrideState::ThermalPause => p.accent_coral,
                         };
-                        pill(ui, st.thermal_override.label(), col);
+                        pill(ui, st.thermal_override.label(), col, p.is_dark);
                     });
                 });
                 ui.add_space(10.0);
@@ -476,24 +970,24 @@ impl CloudStreamGui {
                 if let Some(ref r) = st.latest_thermal {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Peak / Controller").size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new("Peak / Controller").size(11.5).color(p.text_muted));
                             let tcol = if r.peak_temp_c >= 72 {
-                                ACCENT_CORAL
+                                p.accent_coral
                             } else if r.peak_temp_c >= 65 {
-                                ACCENT_AMBER
+                                p.accent_amber
                             } else {
-                                ACCENT_EMERALD
+                                p.accent_emerald
                             };
                             ui.label(RichText::new(format!("{}°C", r.peak_temp_c)).size(28.0).strong().color(tcol));
                         });
                         ui.add_space(24.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Composite / NAND").size(11.5).color(TEXT_MUTED));
-                            ui.label(RichText::new(format!("{}°C", r.composite_temp_c)).size(28.0).strong().color(ACCENT_CYAN));
+                            ui.label(RichText::new("Composite / NAND").size(11.5).color(p.text_muted));
+                            ui.label(RichText::new(format!("{}°C", r.composite_temp_c)).size(28.0).strong().color(p.accent_cyan));
                         });
                         ui.add_space(24.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Live Disk I/O").size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new("Live Disk I/O").size(11.5).color(p.text_muted));
                             ui.label(
                                 RichText::new(format!(
                                     "R {:.1}  /  W {:.1} MB/s",
@@ -501,13 +995,13 @@ impl CloudStreamGui {
                                 ))
                                 .size(13.5)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(p.text_primary),
                             );
                             if let (Some(sp), Some(w)) = (r.available_spare_pct, r.percentage_used) {
                                 ui.label(
                                     RichText::new(format!("Spare {}%  •  Wear {}%", sp, w))
                                         .size(11.5)
-                                        .color(TEXT_MUTED),
+                                        .color(p.text_muted),
                                 );
                             }
                         });
@@ -516,11 +1010,11 @@ impl CloudStreamGui {
                     let max_t = r.warning_threshold_c.unwrap_or(80) as f32;
                     let frac = ((r.peak_temp_c as f32) / max_t).clamp(0.0, 1.0);
                     let bar_col = if frac > 0.85 {
-                        ACCENT_CORAL
+                        p.accent_coral
                     } else if frac > 0.72 {
-                        ACCENT_AMBER
+                        p.accent_amber
                     } else {
-                        ACCENT_EMERALD
+                        p.accent_emerald
                     };
                     ui.add(
                         egui::ProgressBar::new(frac)
@@ -531,29 +1025,33 @@ impl CloudStreamGui {
                     ui.label(
                         RichText::new("Live NVMe SMART telemetry requires elevated helper (`cloudstream thermal-daemon`).")
                             .size(12.5)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                 }
             });
 
             // Card 2: Quick Sync Controls
-            card_frame().show(&mut cols[1], |ui| {
+            card_frame(p).show(&mut cols[1], |ui| {
                 ui.label(RichText::new("Sync Controls").size(15.0).strong());
                 ui.add_space(8.0);
 
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Sync All Now").strong().color(Color32::BLACK))
-                                .fill(ACCENT_CYAN)
-                                .min_size(Vec2::new(112.0, 32.0)),
+                            egui::Button::new(
+                                RichText::new("Sync All Now").strong().color(p.text_on_accent),
+                            )
+                            .fill(p.accent_cyan)
+                            .min_size(Vec2::new(112.0, 32.0)),
                         )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         self.dispatch(UiAction::SyncAllNow, true);
                     }
                     if ui
-                        .add(egui::Button::new("Sync Tier 0 (Hot)").min_size(Vec2::new(115.0, 32.0)))
+                        .add(egui::Button::new("Sync Tier 0 (Hot)").min_size(Vec2::new(118.0, 32.0)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         self.dispatch(UiAction::SyncTier0Now, true);
@@ -561,7 +1059,7 @@ impl CloudStreamGui {
                 });
 
                 ui.add_space(10.0);
-                ui.label(RichText::new("Pause Sync (OneDrive-style)").size(12.0).color(TEXT_MUTED));
+                ui.label(RichText::new("Pause Sync (OneDrive-style)").size(12.0).color(p.text_muted));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("2h").clicked() {
@@ -578,7 +1076,10 @@ impl CloudStreamGui {
                     }
                     if st.pause_status_text().is_some() {
                         if ui
-                            .add(egui::Button::new(RichText::new("Resume").color(Color32::BLACK)).fill(ACCENT_EMERALD))
+                            .add(
+                                egui::Button::new(RichText::new("Resume").strong().color(p.text_on_accent))
+                                    .fill(p.accent_emerald),
+                            )
                             .clicked()
                         {
                             self.dispatch(UiAction::Resume, false);
@@ -596,78 +1097,115 @@ impl CloudStreamGui {
                     ),
                     None => "Effective Speed: PAUSED by Thermal Guard".into(),
                 };
-                ui.label(RichText::new(eff_txt).size(12.0).color(TEXT_MUTED));
+                ui.label(RichText::new(eff_txt).size(12.0).color(p.text_muted));
             });
         });
 
         ui.add_space(14.0);
 
-        // Engine Status & Quick Open Row
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Cloud Engines & Quick Access").size(15.0).strong());
+        // Redesigned Engine Status & Quick Access Card:
+        // - rclone rcd engine status lives cleanly in the card header
+        // - Quiet status dots above, prominent colored CTA buttons below!
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Cloud Engines & Quick Access").size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let rcd_col = if st.rcd_online { p.accent_emerald } else { p.accent_coral };
+                    let rcd_txt = if st.rcd_online { "Online" } else { "Offline" };
+                    let resp = ui
+                        .horizontal(|ui| {
+                            ui.label(RichText::new(rcd_txt).size(11.5).strong().color(rcd_col));
+                            ui.label(RichText::new("rclone rcd:").size(11.5).color(p.text_muted));
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 3.8, rcd_col);
+                        })
+                        .response;
+                    resp.on_hover_text(format!(
+                        "Local unmodified rclone Remote Control Daemon (127.0.0.1:{}) powering cloud streaming & Smart Sync.",
+                        cfg.rclone.rcd_port
+                    ));
+                });
+            });
+
             ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+
             ui.columns(3, |cols| {
                 let engine = winfsp::mount_engine_name();
+                // Column 1: WinFsp / Native Virtual Drive
                 cols[0].vertical(|ui| {
-                    let mount_pill = if st.winfsp_mounted {
-                        format!("{} Mount: ONLINE", engine)
+                    let (dot_col, state_lbl) = if st.winfsp_mounted {
+                        (p.accent_emerald, "Online")
+                    } else if cfg.winfsp.enabled {
+                        (p.accent_amber, "Standby")
                     } else {
-                        format!("{} Mount: STANDBY", engine)
+                        (p.text_muted, "Disabled")
                     };
-                    pill(
-                        ui,
-                        &mount_pill,
-                        if st.winfsp_mounted { ACCENT_EMERALD } else { ACCENT_AMBER },
-                    );
+                    status_dot_label(ui, dot_col, &format!("{} Drive", engine), state_lbl, p);
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
-                            "{}  (Cache cap {})",
+                            "{}  ·  Cache cap {}",
                             cfg.winfsp.drive_letter, cfg.winfsp.vfs_cache_max_size
                         ))
                         .size(12.0)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-                    if ui.button(format!("Open {}", cfg.winfsp.drive_letter)).clicked() {
+                        .color(p.text_muted),
+                    )
+                    .on_hover_text("On-demand virtual drive backed by rclone VFS cache. Change cache cap anytime in Settings.");
+                    ui.add_space(10.0);
+                    let open_lbl = format!("Open {} Drive", cfg.winfsp.drive_letter);
+                    if cta_button(ui, &open_lbl, p.accent_cyan, st.winfsp_mounted, p).clicked() {
                         open_path_in_shell(&format_mount_open_path(&cfg.winfsp.drive_letter));
                     }
                 });
 
+                // Column 2: CFAPI Sync Root (Windows) / Native OS Mount Note (Linux/macOS)
                 cols[1].vertical(|ui| {
                     if cfg!(windows) {
-                        pill(
-                            ui,
-                            if st.cfapi_connected { "CFAPI Sync Root: ONLINE" } else { "CFAPI Sync Root: STANDBY" },
-                            if st.cfapi_connected { ACCENT_EMERALD } else { ACCENT_AMBER },
-                        );
+                        let (dot_col, state_lbl) = if st.cfapi_connected {
+                            (p.accent_emerald, "Online")
+                        } else if cfg.cfapi.enabled {
+                            (p.accent_amber, "Standby")
+                        } else {
+                            (p.text_muted, "Disabled")
+                        };
+                        status_dot_label(ui, dot_col, "CFAPI Sync Root", state_lbl, p);
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&cfg.cfapi.sync_root_path).size(11.5).color(TEXT_MUTED));
-                        ui.add_space(6.0);
-                        if ui.button("Open CFAPI Folder").clicked() {
+                        ui.label(RichText::new(&cfg.cfapi.sync_root_path).size(11.5).color(p.text_muted))
+                            .on_hover_text("Optional native Windows Explorer placeholder folder with per-file Pin / Unpin.");
+                        ui.add_space(10.0);
+                        if cta_button(ui, "Open CFAPI Folder", p.accent_cyan, st.cfapi_connected, p).clicked() {
                             open_path_in_shell(&cfg.cfapi.sync_root_path);
                         }
                     } else {
-                        pill(ui, "Native OS Mount Mode", ACCENT_CYAN);
+                        status_dot_label(ui, p.accent_cyan, "Native OS Mount", "Active", p);
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("On-demand streaming runs directly via native FUSE/NFS mount.")
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(p.text_muted),
                         );
                     }
                 });
 
+                // Column 3: Offline Sync Folder
                 cols[2].vertical(|ui| {
-                    pill(
-                        ui,
-                        if st.rcd_online { "rclone rcd: ONLINE" } else { "rclone rcd: OFFLINE" },
-                        if st.rcd_online { ACCENT_EMERALD } else { ACCENT_CORAL },
-                    );
+                    let (dot_col, state_lbl) = if !cfg.bisync.enabled {
+                        (p.text_muted, "Disabled")
+                    } else if st.pause_status_text().is_some() {
+                        (p.accent_amber, "Paused")
+                    } else if st.rcd_online {
+                        (p.accent_emerald, "Active")
+                    } else {
+                        (p.accent_amber, "Standby")
+                    };
+                    status_dot_label(ui, dot_col, "Offline Sync", state_lbl, p);
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&cfg.bisync.offline_root).size(11.5).color(TEXT_MUTED));
-                    ui.add_space(6.0);
-                    if ui.button("Open Offline Folder").clicked() {
+                    ui.label(RichText::new(&cfg.bisync.offline_root).size(11.5).color(p.text_muted))
+                        .on_hover_text("Always-available local mirror synced bidirectionally via Smart Sync / Scheduled Sync tiers.");
+                    ui.add_space(10.0);
+                    if cta_button(ui, "Open Offline Folder", p.accent_emerald, cfg.bisync.enabled, p).clicked() {
                         open_path_in_shell(&cfg.bisync.offline_root);
                     }
                 });
@@ -675,12 +1213,12 @@ impl CloudStreamGui {
         });
     }
 
-    fn render_telemetry(&mut self, ui: &mut egui::Ui) {
+    fn render_telemetry(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         ui.label(RichText::new("SSD Temperature & Disk Throughput History").size(22.0).strong());
         ui.label(
             RichText::new("Optional in-RAM live recorder (OFF by default). Uses ~34 KB RAM, 0 extra disk I/O, and stops repainting when minimized to tray.")
                 .size(12.5)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
         );
         ui.add_space(12.0);
 
@@ -693,7 +1231,7 @@ impl CloudStreamGui {
         let live_r = st.live_read_mb_s;
         let live_w = st.live_write_mb_s;
 
-        card_frame().show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let rec_changed = ui
                     .checkbox(&mut recording, RichText::new("Record Live History").strong().size(14.0))
@@ -709,9 +1247,9 @@ impl CloudStreamGui {
                 }
 
                 ui.add_space(16.0);
-                ui.label(RichText::new("Sample every:").color(TEXT_MUTED));
+                ui.label(RichText::new("Sample every:").color(p.text_muted));
                 for secs in [5u64, 15, 30] {
-                    if ui.selectable_label(sample_secs == secs, format!("{}s", secs)).clicked() {
+                    if filter_chip_button(ui, &format!("{}s", secs), sample_secs == secs, p.accent_cyan, p).clicked() {
                         self.dispatch(
                             UiAction::SetTelemetryRecording {
                                 enabled: recording,
@@ -754,7 +1292,7 @@ impl CloudStreamGui {
                 .as_ref()
                 .map(|r| r.summary_line())
                 .unwrap_or_else(|| "SSD Telemetry: N/A (requires elevated thermal-daemon)".into());
-            ui.label(RichText::new(t_txt).size(12.5).color(ACCENT_CYAN));
+            ui.label(RichText::new(t_txt).size(12.5).color(p.accent_cyan));
             ui.label(
                 RichText::new(format!(
                     "Live Throughput: Read {:.2} MB/s  •  Write {:.2} MB/s  •  Samples: {}",
@@ -763,83 +1301,313 @@ impl CloudStreamGui {
                     samples.len()
                 ))
                 .size(12.0)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
             );
         });
 
         ui.add_space(12.0);
 
         // Dual-Panel Vector Chart
-        card_frame().show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Temperature (°C)").strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new("Temperature (°C)").strong().color(p.text_primary));
                 ui.add_space(12.0);
-                ui.label(RichText::new("■ Peak / Controller").size(12.0).color(ACCENT_AMBER));
-                ui.label(RichText::new("■ NAND / Composite").size(12.0).color(ACCENT_CYAN));
+                ui.label(RichText::new("■ Peak / Controller").size(12.0).color(p.accent_amber));
+                ui.label(RichText::new("■ NAND / Composite").size(12.0).color(p.accent_cyan));
                 if let Some((soft, pause, _)) = policy.thresholds() {
                     ui.label(
                         RichText::new(format!("■ Soft {}°C / Pause {}°C", soft, pause))
                             .size(12.0)
-                            .color(ACCENT_CORAL),
+                            .color(p.accent_coral),
                     );
                 }
             });
             ui.add_space(6.0);
-            draw_temp_chart(ui, &samples, policy.thresholds());
+            draw_temp_chart(ui, &samples, policy.thresholds(), p);
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Disk Throughput (MB/s)").strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new("Disk Throughput (MB/s)").strong().color(p.text_primary));
                 ui.add_space(12.0);
-                ui.label(RichText::new("■ Read MB/s").size(12.0).color(ACCENT_EMERALD));
-                ui.label(RichText::new("■ Write MB/s").size(12.0).color(ACCENT_VIOLET));
+                ui.label(RichText::new("■ Read MB/s").size(12.0).color(p.accent_emerald));
+                ui.label(RichText::new("■ Write MB/s").size(12.0).color(p.accent_violet));
             });
             ui.add_space(6.0);
-            draw_throughput_chart(ui, &samples);
+            draw_throughput_chart(ui, &samples, p);
         });
     }
 
-    fn render_smart_sync(&mut self, ui: &mut egui::Ui) {
+    fn render_smart_sync(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         ui.label(RichText::new("Smart Sync & Offline Folders").size(22.0).strong());
         ui.label(
-            RichText::new("Passive NTFS kernel watcher promotes active folders to Tier 0 (5 min) and cools idle ones down to 12 hours — 0% idle disk scanning.")
+            RichText::new("Passive OS kernel watcher promotes active folders to Tier 0 (Hot) and cools idle archives down automatically — 0% idle disk scanning.")
                 .size(12.5)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
         );
         ui.add_space(12.0);
 
-        // Sync Mode Toggle Card
-        card_frame().show(ui, |ui| {
-            let mode = self.snap.state.sync_mode;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Active Mode:").strong());
-                if ui.selectable_label(mode == SyncMode::Smart, "Smart Sync (Adaptive 5m / 30m / 2h / 12h)").clicked() {
-                    self.dispatch(UiAction::SetSyncMode(SyncMode::Smart), true);
+        let mode = self.snap.state.sync_mode;
+
+        // 1. Unmistakable Segmented Mode Toggle Card
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Sync Mode:").size(13.5).strong());
+                ui.add_space(4.0);
+                if mode_toggle_button(ui, "Smart Sync (Adaptive Tiers)", mode == SyncMode::Smart, p).clicked() {
+                    if mode != SyncMode::Smart {
+                        self.tier_filter = TierFilter::All;
+                        self.dispatch(UiAction::SetSyncMode(SyncMode::Smart), true);
+                    }
                 }
-                if ui.selectable_label(mode == SyncMode::Scheduled, "Scheduled Sync (Fixed Tiers)").clicked() {
-                    self.dispatch(UiAction::SetSyncMode(SyncMode::Scheduled), true);
+                if mode_toggle_button(ui, "Scheduled Sync (Fixed Tiers)", mode == SyncMode::Scheduled, p).clicked() {
+                    if mode != SyncMode::Scheduled {
+                        self.tier_filter = TierFilter::All;
+                        self.dispatch(UiAction::SetSyncMode(SyncMode::Scheduled), true);
+                    }
                 }
             });
+            ui.add_space(6.0);
+            let mode_desc = match mode {
+                SyncMode::Smart => "Smart Sync automatically promotes any edited folder to Tier 0 (Hot) and cools inactive folders down through Tiers 1–3. You can also pin any folder below.",
+                SyncMode::Scheduled => "Scheduled Sync runs every folder on its assigned fixed tier interval below, regardless of recent edit activity.",
+            };
+            ui.label(RichText::new(mode_desc).size(11.5).color(p.text_muted));
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Add Folder Card
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Add Remote Folder to Offline Sync:").strong());
+        // 2. Inline Schedule Editor Card (adapts to Active Mode — saves live!)
+        card_frame(p).show(ui, |ui| {
+            match mode {
+                SyncMode::Smart => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Smart Sync Tier Intervals & Activity Windows").size(14.5).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Save Smart Schedule")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.text_on_accent),
+                                    )
+                                    .fill(if self.smart_dirty { p.accent_cyan } else { p.accent_emerald }),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let d = self.smart_draft.clone();
+                                self.smart_dirty = false;
+                                self.dispatch(
+                                    UiAction::UpdateSmartSchedule {
+                                        tier0_minutes: d.tier0_minutes,
+                                        tier1_minutes: d.tier1_minutes,
+                                        tier2_minutes: d.tier2_minutes,
+                                        tier3_minutes: d.tier3_minutes,
+                                        hot_window_hours: d.hot_window_hours,
+                                        warm_window_hours: d.warm_window_hours,
+                                        cool_window_days: d.cool_window_days,
+                                    },
+                                    true,
+                                );
+                            }
+                            if self.smart_dirty {
+                                if ui.button("Reset").clicked() {
+                                    self.smart_draft = self.snap.config.smart_sync.clone();
+                                    self.smart_dirty = false;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    egui::Grid::new("smart_schedule_grid")
+                        .num_columns(4)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Tier").size(12.0).strong().color(p.text_muted));
+                            ui.label(RichText::new("Sync Every (min)").size(12.0).strong().color(p.text_muted));
+                            ui.label(RichText::new("Auto-Tier Window").size(12.0).strong().color(p.text_muted));
+                            ui.label(RichText::new("Purpose").size(12.0).strong().color(p.text_muted));
+                            ui.end_row();
+
+                            // Tier 0
+                            pill(ui, "Tier 0 (Hot)", p.accent_coral, p.is_dark);
+                            if ui.add(egui::DragValue::new(&mut self.smart_draft.tier0_minutes).range(1..=120).suffix(" min")).changed() {
+                                self.smart_dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Edited within").size(12.0).color(p.text_muted));
+                                if ui.add(egui::DragValue::new(&mut self.smart_draft.hot_window_hours).range(1..=72).suffix(" hrs")).changed() {
+                                    self.smart_dirty = true;
+                                }
+                            });
+                            ui.label(RichText::new("Files you are actively editing right now").size(11.5).color(p.text_muted));
+                            ui.end_row();
+
+                            // Tier 1
+                            pill(ui, "Tier 1 (Warm)", p.accent_amber, p.is_dark);
+                            if ui.add(egui::DragValue::new(&mut self.smart_draft.tier1_minutes).range(5..=360).suffix(" min")).changed() {
+                                self.smart_dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Edited within").size(12.0).color(p.text_muted));
+                                if ui.add(egui::DragValue::new(&mut self.smart_draft.warm_window_hours).range(2..=336).suffix(" hrs")).changed() {
+                                    self.smart_dirty = true;
+                                }
+                            });
+                            ui.label(RichText::new("Recent daily & weekly work").size(11.5).color(p.text_muted));
+                            ui.end_row();
+
+                            // Tier 2
+                            pill(ui, "Tier 2 (Cool)", p.accent_cyan, p.is_dark);
+                            if ui.add(egui::DragValue::new(&mut self.smart_draft.tier2_minutes).range(15..=1440).suffix(" min")).changed() {
+                                self.smart_dirty = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Edited within").size(12.0).color(p.text_muted));
+                                if ui.add(egui::DragValue::new(&mut self.smart_draft.cool_window_days).range(1..=180).suffix(" days")).changed() {
+                                    self.smart_dirty = true;
+                                }
+                            });
+                            ui.label(RichText::new("Occasional folders & default for untouched folders").size(11.5).color(p.text_muted));
+                            ui.end_row();
+
+                            // Tier 3
+                            pill(ui, "Tier 3 (Cold)", p.text_muted, p.is_dark);
+                            if ui.add(egui::DragValue::new(&mut self.smart_draft.tier3_minutes).range(60..=4320).suffix(" min")).changed() {
+                                self.smart_dirty = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("> {} days idle", self.smart_draft.cool_window_days))
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                            ui.label(RichText::new("Quiet archives (minimal SSD wakeups)").size(11.5).color(p.text_muted));
+                            ui.end_row();
+                        });
+                }
+                SyncMode::Scheduled => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Fixed Tier Schedules (Scheduled Sync)").size(14.5).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Save Fixed Schedule")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.text_on_accent),
+                                    )
+                                    .fill(if self.fixed_dirty { p.accent_cyan } else { p.accent_emerald }),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let tiers = self.fixed_tiers_draft.clone();
+                                self.fixed_dirty = false;
+                                self.dispatch(UiAction::UpdateFixedTiers { tiers }, true);
+                            }
+                            if ui.button("+ Add Tier").clicked() {
+                                let n = self.fixed_tiers_draft.len() + 1;
+                                self.fixed_tiers_draft.push(BisyncTier {
+                                    name: format!("tier{}", n),
+                                    interval_minutes: 60,
+                                    folders: Vec::new(),
+                                });
+                                self.fixed_dirty = true;
+                            }
+                            if self.fixed_dirty {
+                                if ui.button("Reset").clicked() {
+                                    self.fixed_tiers_draft = self.snap.config.bisync.tiers.clone();
+                                    self.fixed_dirty = false;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    let mut remove_idx: Option<usize> = None;
+                    let tier_count = self.fixed_tiers_draft.len();
+                    egui::Grid::new("fixed_schedule_grid")
+                        .num_columns(4)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Tier Name").size(12.0).strong().color(p.text_muted));
+                            ui.label(RichText::new("Sync Every (min)").size(12.0).strong().color(p.text_muted));
+                            ui.label(RichText::new("Assigned Folders").size(12.0).strong().color(p.text_muted));
+                            ui.label(RichText::new("Actions").size(12.0).strong().color(p.text_muted));
+                            ui.end_row();
+
+                            for (idx, t) in self.fixed_tiers_draft.iter_mut().enumerate() {
+                                if ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(120.0)).changed() {
+                                    self.fixed_dirty = true;
+                                }
+                                if ui.add(egui::DragValue::new(&mut t.interval_minutes).range(5..=4320).suffix(" min")).changed() {
+                                    self.fixed_dirty = true;
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} folder{}", t.folders.len(), if t.folders.len() == 1 { "" } else { "s" }))
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
+                                let can_delete = tier_count > 1 && t.folders.is_empty();
+                                if ui
+                                    .add_enabled(can_delete, egui::Button::new("Remove").small())
+                                    .on_disabled_hover_text("Move all folders out of this tier first to remove it.")
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(idx) = remove_idx {
+                        self.fixed_tiers_draft.remove(idx);
+                        self.fixed_dirty = true;
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 3. Add Remote Folder Card
+        let cfg_snap = self.snap.config.clone();
+        if self.new_folder_tier >= cfg_snap.bisync.tiers.len() {
+            self.new_folder_tier = 0;
+        }
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Add Remote Folder:").strong());
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_folder_input)
                         .hint_text("e.g. Documents/ActiveProject")
-                        .desired_width(280.0),
+                        .desired_width(270.0),
                 );
-                egui::ComboBox::from_id_salt("tier_select")
-                    .selected_text(if self.new_folder_tier == 0 { "tier1" } else { "tier2" })
+                let sel_name = cfg_snap
+                    .bisync
+                    .tiers
+                    .get(self.new_folder_tier)
+                    .map(|t| format!("{} ({}m)", t.name, t.interval_minutes))
+                    .unwrap_or_else(|| "tier1".into());
+                egui::ComboBox::from_id_salt("tier_select_add")
+                    .selected_text(sel_name)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.new_folder_tier, 0, "tier1");
-                        ui.selectable_value(&mut self.new_folder_tier, 1, "tier2");
+                        for (idx, t) in cfg_snap.bisync.tiers.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.new_folder_tier,
+                                idx,
+                                format!("{} ({}m)", t.name, t.interval_minutes),
+                            );
+                        }
                     });
-                if ui.button("+ Add").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("+ Add Folder").strong().color(p.text_on_accent))
+                            .fill(p.accent_cyan),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     let clean = self.new_folder_input.trim().replace('\\', "/").trim_matches('/').to_string();
                     if !clean.is_empty() {
                         let tier_idx = self.new_folder_tier;
@@ -850,72 +1618,243 @@ impl CloudStreamGui {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Live Folder Table
-        let cfg_snap = self.snap.config.clone();
+        // 4. Filterable Folder Table with Inline Tier Editing
         let temp_ledger = SmartActivityLedger {
             folders: self.snap.ledger_folders.clone(),
             dirty: false,
         };
+        let all_folders = cfg_snap.all_offline_folders();
+
         let mut to_remove: Option<String> = None;
         let mut to_sync: Option<String> = None;
+        let mut to_pin_smart: Option<(String, Option<String>)> = None;
+        let mut to_move_fixed: Option<(String, usize)> = None;
 
-        card_frame().show(ui, |ui| {
-            egui::Grid::new("smart_sync_table")
-                .striped(true)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Folder").strong().color(TEXT_MUTED));
-                    ui.label(RichText::new("Smart Tier").strong().color(TEXT_MUTED));
-                    ui.label(RichText::new("Interval").strong().color(TEXT_MUTED));
-                    ui.label(RichText::new("Last Modified").strong().color(TEXT_MUTED));
-                    ui.label(RichText::new("Last Synced").strong().color(TEXT_MUTED));
-                    ui.label(RichText::new("Actions").strong().color(TEXT_MUTED));
-                    ui.end_row();
+        card_frame(p).show(ui, |ui| {
+            // Tier Filter Bar + Quick Search
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Filter:").size(12.0).strong().color(p.text_muted));
+                if filter_chip_button(
+                    ui,
+                    &format!("All ({})", all_folders.len()),
+                    self.tier_filter == TierFilter::All,
+                    p.accent_cyan,
+                    p,
+                )
+                .clicked()
+                {
+                    self.tier_filter = TierFilter::All;
+                }
 
-                    for folder in cfg_snap.all_offline_folders() {
-                        let tier = temp_ledger.compute_tier(&folder, &cfg_snap.smart_sync);
-                        let mins = tier.interval_minutes(&cfg_snap.smart_sync);
-                        let entry = temp_ledger.folders.get(&folder);
-                        let last_mod = entry
-                            .and_then(|e| e.last_modified_utc)
-                            .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| "Never".into());
-                        let last_sync = entry
-                            .and_then(|e| e.last_synced_utc)
-                            .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| "Pending".into());
-
-                        let disp = if folder.len() > 42 {
-                            format!("...{}", &folder[folder.len() - 39..])
-                        } else {
-                            folder.clone()
-                        };
-                        ui.label(RichText::new(disp).size(12.5)).on_hover_text(&folder);
-
-                        let tcol = match tier {
-                            SmartTier::Tier0Hot => ACCENT_CORAL,
-                            SmartTier::Tier1Warm => ACCENT_AMBER,
-                            SmartTier::Tier2Cool => ACCENT_CYAN,
-                            SmartTier::Tier3Cold => TEXT_MUTED,
-                        };
-                        pill(ui, tier.label(), tcol);
-                        ui.label(format!("{}m", mins));
-                        ui.label(RichText::new(last_mod).size(12.0).color(TEXT_MUTED));
-                        ui.label(RichText::new(last_sync).size(12.0).color(TEXT_MUTED));
-
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Sync").clicked() {
-                                to_sync = Some(folder.clone());
+                match mode {
+                    SyncMode::Smart => {
+                        let tiers = [
+                            (SmartTier::Tier0Hot, "Tier 0 Hot", p.accent_coral),
+                            (SmartTier::Tier1Warm, "Tier 1 Warm", p.accent_amber),
+                            (SmartTier::Tier2Cool, "Tier 2 Cool", p.accent_cyan),
+                            (SmartTier::Tier3Cold, "Tier 3 Cold", p.text_muted),
+                        ];
+                        for (st_tier, lbl, col) in tiers {
+                            let cnt = all_folders
+                                .iter()
+                                .filter(|f| temp_ledger.compute_tier(f, &cfg_snap.smart_sync) == st_tier)
+                                .count();
+                            if filter_chip_button(
+                                ui,
+                                &format!("{} ({})", lbl, cnt),
+                                self.tier_filter == TierFilter::Smart(st_tier),
+                                col,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                self.tier_filter = TierFilter::Smart(st_tier);
                             }
-                            if ui.small_button("×").on_hover_text("Remove from offline sync").clicked() {
-                                to_remove = Some(folder.clone());
-                            }
-                        });
-                        ui.end_row();
+                        }
                     }
+                    SyncMode::Scheduled => {
+                        for (idx, t) in cfg_snap.bisync.tiers.iter().enumerate() {
+                            if filter_chip_button(
+                                ui,
+                                &format!("{} ({})", t.name, t.folders.len()),
+                                self.tier_filter == TierFilter::Fixed(idx),
+                                p.accent_cyan,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                self.tier_filter = TierFilter::Fixed(idx);
+                            }
+                        }
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.folder_search)
+                            .hint_text("Search folders...")
+                            .desired_width(155.0),
+                    );
                 });
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            let search_q = self.folder_search.trim().to_ascii_lowercase();
+            let filtered: Vec<String> = all_folders
+                .into_iter()
+                .filter(|folder| {
+                    if !search_q.is_empty() && !folder.to_ascii_lowercase().contains(&search_q) {
+                        return false;
+                    }
+                    match &self.tier_filter {
+                        TierFilter::All => true,
+                        TierFilter::Smart(t) => temp_ledger.compute_tier(folder, &cfg_snap.smart_sync) == *t,
+                        TierFilter::Fixed(idx) => cfg_snap.fixed_tier_index_for(folder) == Some(*idx),
+                    }
+                })
+                .collect();
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new("No offline folders match the current tier filter.")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+            } else {
+                egui::Grid::new("smart_sync_table")
+                    .striped(true)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Folder").strong().color(p.text_muted));
+                        ui.label(
+                            RichText::new(if mode == SyncMode::Smart {
+                                "Tier (Click to Pin / Auto)"
+                            } else {
+                                "Fixed Tier (Editable)"
+                            })
+                            .strong()
+                            .color(p.text_muted),
+                        );
+                        ui.label(RichText::new("Interval").strong().color(p.text_muted));
+                        ui.label(RichText::new("Last Modified").strong().color(p.text_muted));
+                        ui.label(RichText::new("Last Synced").strong().color(p.text_muted));
+                        ui.label(RichText::new("Actions").strong().color(p.text_muted));
+                        ui.end_row();
+
+                        for (row_idx, folder) in filtered.iter().enumerate() {
+                            let entry = temp_ledger.folders.get(folder);
+                            let last_mod = entry
+                                .and_then(|e| e.last_modified_utc)
+                                .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+                                .unwrap_or_else(|| "Never".into());
+                            let last_sync = entry
+                                .and_then(|e| e.last_synced_utc)
+                                .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+                                .unwrap_or_else(|| "Pending".into());
+
+                            let disp = if folder.len() > 38 {
+                                format!("...{}", &folder[folder.len() - 35..])
+                            } else {
+                                folder.clone()
+                            };
+                            ui.label(RichText::new(disp).size(12.5)).on_hover_text(folder);
+
+                            match mode {
+                                SyncMode::Smart => {
+                                    let tier = temp_ledger.compute_tier(folder, &cfg_snap.smart_sync);
+                                    let mins = tier.interval_minutes(&cfg_snap.smart_sync);
+                                    let pinned_key = cfg_snap.smart_sync.pinned_tier_key(folder).map(|s| s.to_string());
+                                    let tcol = match tier {
+                                        SmartTier::Tier0Hot => p.accent_coral,
+                                        SmartTier::Tier1Warm => p.accent_amber,
+                                        SmartTier::Tier2Cool => p.accent_cyan,
+                                        SmartTier::Tier3Cold => p.text_muted,
+                                    };
+                                    let sel_lbl = if pinned_key.is_some() {
+                                        format!("Pinned: {}", tier.label())
+                                    } else {
+                                        format!("Auto: {}", tier.label())
+                                    };
+                                    egui::ComboBox::from_id_salt(("smart_tier_row", row_idx))
+                                        .width(158.0)
+                                        .selected_text(RichText::new(sel_lbl).size(11.5).strong().color(tcol))
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(pinned_key.is_none(), "Auto (Smart Adaptive)")
+                                                .clicked()
+                                            {
+                                                to_pin_smart = Some((folder.clone(), None));
+                                            }
+                                            for opt in [
+                                                SmartTier::Tier0Hot,
+                                                SmartTier::Tier1Warm,
+                                                SmartTier::Tier2Cool,
+                                                SmartTier::Tier3Cold,
+                                            ] {
+                                                let k = opt.as_key();
+                                                let is_sel = pinned_key.as_deref() == Some(k);
+                                                if ui
+                                                    .selectable_label(is_sel, format!("Pin: {}", opt.label()))
+                                                    .clicked()
+                                                {
+                                                    to_pin_smart = Some((folder.clone(), Some(k.to_string())));
+                                                }
+                                            }
+                                        });
+                                    ui.label(format!("{}m", mins));
+                                }
+                                SyncMode::Scheduled => {
+                                    let cur_idx = cfg_snap.fixed_tier_index_for(folder).unwrap_or(0);
+                                    let cur_tier = cfg_snap.bisync.tiers.get(cur_idx);
+                                    let sel_lbl = cur_tier
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_else(|| "tier1".into());
+                                    let mins = cur_tier.map(|t| t.interval_minutes).unwrap_or(60);
+                                    egui::ComboBox::from_id_salt(("fixed_tier_row", row_idx))
+                                        .width(132.0)
+                                        .selected_text(RichText::new(sel_lbl).size(12.0).strong().color(p.accent_cyan))
+                                        .show_ui(ui, |ui| {
+                                            for (t_idx, t) in cfg_snap.bisync.tiers.iter().enumerate() {
+                                                if ui
+                                                    .selectable_label(
+                                                        cur_idx == t_idx,
+                                                        format!("{} ({}m)", t.name, t.interval_minutes),
+                                                    )
+                                                    .clicked()
+                                                    && cur_idx != t_idx
+                                                {
+                                                    to_move_fixed = Some((folder.clone(), t_idx));
+                                                }
+                                            }
+                                        });
+                                    ui.label(format!("{}m", mins));
+                                }
+                            }
+
+                            ui.label(RichText::new(last_mod).size(12.0).color(p.text_muted));
+                            ui.label(RichText::new(last_sync).size(12.0).color(p.text_muted));
+
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Sync").clicked() {
+                                    to_sync = Some(folder.clone());
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove from offline sync (cloud files are NOT deleted)")
+                                    .clicked()
+                                {
+                                    to_remove = Some(folder.clone());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            }
         });
 
         if let Some(f) = to_sync {
@@ -924,14 +1863,20 @@ impl CloudStreamGui {
         if let Some(rem) = to_remove {
             self.dispatch(UiAction::RemoveFolder { folder: rem }, true);
         }
+        if let Some((folder, tier_key)) = to_pin_smart {
+            self.dispatch(UiAction::SetFolderSmartPin { folder, tier_key }, true);
+        }
+        if let Some((folder, tier_idx)) = to_move_fixed {
+            self.dispatch(UiAction::SetFolderFixedTier { folder, tier_idx }, true);
+        }
     }
 
-    fn render_perf_thermal(&mut self, ui: &mut egui::Ui) {
+    fn render_perf_thermal(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         ui.label(RichText::new("Decoupled Performance & Thermal Guard").size(22.0).strong());
         ui.label(
             RichText::new("Performance controls your speed while the SSD is cool. Thermal Guard operates independently and overrides speed ONLY if the SSD gets warm or hot.")
                 .size(12.5)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
         );
         ui.add_space(14.0);
 
@@ -941,8 +1886,8 @@ impl CloudStreamGui {
 
         ui.columns(2, |cols| {
             // Left: Performance Profile
-            card_frame().show(&mut cols[0], |ui| {
-                ui.label(RichText::new("Performance Profile (When Cool)").size(16.0).strong().color(ACCENT_CYAN));
+            card_frame(p).show(&mut cols[0], |ui| {
+                ui.label(RichText::new("Performance Profile (When Cool)").size(16.0).strong().color(p.accent_cyan));
                 ui.add_space(10.0);
 
                 let profiles = [
@@ -950,21 +1895,21 @@ impl CloudStreamGui {
                     (PerformanceProfile::Normal, "Normal (Recommended)", "40 MB/s cap, 2 transfers — fast & cool"),
                     (PerformanceProfile::FullSpeed, "Full Speed", "Uncapped throughput, 4 transfers — maximum speed when SSD is cool"),
                 ];
-                for (p, title, desc) in profiles {
-                    let selected = st.performance == p;
+                for (prof, title, desc) in profiles {
+                    let selected = st.performance == prof;
                     if ui.radio(selected, RichText::new(title).strong().size(14.0)).clicked() {
-                        chosen_perf = Some(p);
+                        chosen_perf = Some(prof);
                     }
                     ui.indent(format!("perf_desc_{}", title), |ui| {
-                        ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
+                        ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(p.text_muted)).wrap());
                     });
                     ui.add_space(8.0);
                 }
             });
 
             // Right: Thermal Guard Policy
-            card_frame().show(&mut cols[1], |ui| {
-                ui.label(RichText::new("Thermal Guard (Overrides Speed When Hot)").size(16.0).strong().color(ACCENT_AMBER));
+            card_frame(p).show(&mut cols[1], |ui| {
+                ui.label(RichText::new("Thermal Guard (Overrides Speed When Hot)").size(16.0).strong().color(p.accent_amber));
                 ui.add_space(10.0);
 
                 let policies = [
@@ -979,22 +1924,22 @@ impl CloudStreamGui {
                         chosen_pol = Some(pol);
                     }
                     ui.indent(format!("therm_desc_{}", title), |ui| {
-                        ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_MUTED)).wrap());
+                        ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(p.text_muted)).wrap());
                     });
                     ui.add_space(8.0);
                 }
             });
         });
 
-        if let Some(p) = chosen_perf {
-            self.dispatch(UiAction::SetPerformance(p), true);
+        if let Some(prof) = chosen_perf {
+            self.dispatch(UiAction::SetPerformance(prof), true);
         }
         if let Some(pol) = chosen_pol {
             self.dispatch(UiAction::SetThermalPolicy(pol), true);
         }
 
         ui.add_space(12.0);
-        card_frame().show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
             let eff = match st.effective_speed() {
                 Some((bw, tr)) => format!(
                     "Current Effective Speed: {} ({} transfer{})  —  Thermal State: {}",
@@ -1005,84 +1950,382 @@ impl CloudStreamGui {
                 ),
                 None => format!("Current Effective Speed: PAUSED  —  {}", st.thermal_override.label()),
             };
-            ui.label(RichText::new(eff).size(14.0).strong().color(ACCENT_EMERALD));
+            ui.label(RichText::new(eff).size(14.0).strong().color(p.accent_emerald));
         });
     }
 
-    fn render_settings_logs(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Settings & Live Activity Log").size(22.0).strong());
-        ui.add_space(12.0);
-
-        let cfg = self.snap.config.clone();
-        let startup_cmd = startup::get_startup_command();
-
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("System Integration").size(15.0).strong());
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let mut auto_start = startup_cmd.is_some();
-                if ui.checkbox(&mut auto_start, "Start CloudStream automatically on login").changed() {
-                    if auto_start {
-                        match startup::enable_startup() {
-                            Ok(c) => self.toast_msg = Some(format!("Startup enabled: {}", c)),
-                            Err(e) => self.toast_msg = Some(format!("Startup error: {}", e)),
-                        }
-                    } else {
-                        let _ = startup::disable_startup();
-                        self.toast_msg = Some("Startup disabled.".into());
+    fn render_settings(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Settings").size(22.0).strong());
+                ui.label(
+                    RichText::new("Configure CloudStream directly below — no manual TOML editing required.")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save_lbl = if self.settings_dirty {
+                    "Save Settings *"
+                } else {
+                    "Save Settings"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(save_lbl).size(13.0).strong().color(p.text_on_accent))
+                            .fill(if self.settings_dirty { p.accent_cyan } else { p.accent_emerald })
+                            .min_size(Vec2::new(136.0, 32.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    let draft = self.settings_draft.clone();
+                    self.settings_dirty = false;
+                    self.dispatch(UiAction::SaveAppSettings(draft), true);
+                }
+                if self.settings_dirty {
+                    if ui
+                        .add(egui::Button::new("Discard").min_size(Vec2::new(76.0, 32.0)))
+                        .clicked()
+                    {
+                        self.settings_draft = self.snap.config.clone();
+                        self.settings_dirty = false;
                     }
                 }
-                ui.add_space(16.0);
-                if ui.button("Open cloudstream.toml").clicked() {
-                    open_path_in_shell(&self.cfg_path.to_string_lossy());
-                }
             });
-            ui.add_space(8.0);
-            ui.label(RichText::new(format!("rclone binary : {}", cfg.rclone.binary_path)).size(12.0).color(TEXT_MUTED));
-            ui.label(RichText::new(format!("rclone.conf   : {}", cfg.rclone.config_path)).size(12.0).color(TEXT_MUTED));
-            ui.label(
-                RichText::new(format!(
-                    "{} runtime: available={}",
-                    winfsp::mount_engine_name(),
-                    winfsp::is_winfsp_installed()
-                ))
-                .size(12.0)
-                .color(TEXT_MUTED),
-            );
-            ui.label(RichText::new(format!("Config file   : {}", self.cfg_path.display())).size(12.0).color(TEXT_MUTED));
         });
 
         ui.add_space(12.0);
 
-        card_frame().show(ui, |ui| {
+        let startup_cmd = startup::get_startup_command();
+
+        // Card 1: Startup & Virtual Cloud Mount (WinFsp / FUSE / NFS)
+        card_frame(p).show(ui, |ui| {
+            ui.label(RichText::new("General & Virtual Cloud Drive").size(15.0).strong());
+            ui.add_space(8.0);
+
+            let mut auto_start = startup_cmd.is_some();
+            if ui
+                .checkbox(&mut auto_start, "Start CloudStream automatically on login (minimized in tray)")
+                .changed()
+            {
+                if auto_start {
+                    match startup::enable_startup() {
+                        Ok(c) => self.toast_msg = Some(format!("Startup enabled: {}", c)),
+                        Err(e) => self.toast_msg = Some(format!("Startup error: {}", e)),
+                    }
+                } else {
+                    let _ = startup::disable_startup();
+                    self.toast_msg = Some("Startup disabled.".into());
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            let engine = winfsp::mount_engine_name();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Live Activity Log (In-RAM Ring Buffer)").size(15.0).strong());
+                if ui
+                    .checkbox(
+                        &mut self.settings_draft.winfsp.enabled,
+                        RichText::new(format!("Enable {} Virtual Drive Mount", engine)).strong(),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                if cfg!(windows) {
+                    ui.add_space(12.0);
+                    if ui
+                        .checkbox(&mut self.settings_draft.winfsp.network_mode, "Network Mode (blocks Search/Defender crawl)")
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+
+            egui::Grid::new("settings_winfsp_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(if cfg!(windows) { "Drive Letter" } else { "Mount Directory" }).color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.winfsp.drive_letter).desired_width(180.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Volume Name:").color(p.text_muted));
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.winfsp.volume_name).desired_width(160.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("VFS Cache Cap").color(p.text_muted));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.winfsp.vfs_cache_max_size).desired_width(80.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        for preset in ["512M", "1G", "2G", "5G", "10G"] {
+                            let active = self.settings_draft.winfsp.vfs_cache_max_size.eq_ignore_ascii_case(preset);
+                            if filter_chip_button(ui, preset, active, p.accent_cyan, p).clicked() {
+                                self.settings_draft.winfsp.vfs_cache_max_size = preset.to_string();
+                                self.settings_dirty = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Cache Eviction Age").color(p.text_muted));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.winfsp.vfs_cache_max_age).desired_width(80.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        for preset in ["30m", "1h", "6h", "24h"] {
+                            let active = self.settings_draft.winfsp.vfs_cache_max_age.eq_ignore_ascii_case(preset);
+                            if filter_chip_button(ui, preset, active, p.accent_cyan, p).clicked() {
+                                self.settings_draft.winfsp.vfs_cache_max_age = preset.to_string();
+                                self.settings_dirty = true;
+                            }
+                        }
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Read Chunk:").color(p.text_muted));
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.winfsp.vfs_read_chunk_size).desired_width(64.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(10.0);
+
+        // Card 2: CFAPI (Windows) + Offline Bisync + rclone Backend
+        ui.columns(2, |cols| {
+            card_frame(p).show(&mut cols[0], |ui| {
+                ui.label(RichText::new("Offline Sync & CFAPI Sync Root").size(15.0).strong());
+                ui.add_space(8.0);
+
+                if ui
+                    .checkbox(&mut self.settings_draft.bisync.enabled, RichText::new("Enable Offline Bisync Engine").strong())
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.label(RichText::new("Offline Mirror Folder").size(11.5).color(p.text_muted));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings_draft.bisync.offline_root)
+                            .desired_width(ui.available_width() - 8.0),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+
+                if cfg!(windows) {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    if ui
+                        .checkbox(&mut self.settings_draft.cfapi.enabled, RichText::new("Enable Windows CFAPI Sync Root (Optional)").strong())
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                    ui.label(RichText::new("CFAPI Sync Root Folder").size(11.5).color(p.text_muted));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.cfapi.sync_root_path)
+                                .desired_width(ui.available_width() - 8.0),
+                        )
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.settings_draft.cfapi.upload_watcher_enabled, "Auto-upload saved files")
+                            .changed()
+                        {
+                            self.settings_dirty = true;
+                        }
+                        ui.label(RichText::new("Debounce:").size(11.5).color(p.text_muted));
+                        if ui
+                            .add(egui::DragValue::new(&mut self.settings_draft.cfapi.upload_debounce_secs).range(2..=60).suffix("s"))
+                            .changed()
+                        {
+                            self.settings_dirty = true;
+                        }
+                    });
+                }
+            });
+
+            card_frame(p).show(&mut cols[1], |ui| {
+                ui.label(RichText::new("rclone Backend & SSD Telemetry").size(15.0).strong());
+                ui.add_space(8.0);
+
+                egui::Grid::new("settings_rclone_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Remote Name").size(12.0).color(p.text_muted));
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.rclone.remote_name).desired_width(180.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("rclone Binary").size(12.0).color(p.text_muted));
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.rclone.binary_path).desired_width(220.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("rclone.conf").size(12.0).color(p.text_muted));
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.rclone.config_path).desired_width(220.0)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("rcd Local Port").size(12.0).color(p.text_muted));
+                        if ui.add(egui::DragValue::new(&mut self.settings_draft.rclone.rcd_port).range(1024..=65500)).changed() {
+                            self.settings_dirty = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("SSD Drive Index").size(12.0).color(p.text_muted));
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::DragValue::new(&mut self.settings_draft.thermal.drive_index).range(0..=15)).changed() {
+                                self.settings_dirty = true;
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Poll:").size(12.0).color(p.text_muted));
+                            if ui.add(egui::DragValue::new(&mut self.settings_draft.thermal.poll_interval_secs).range(3..=120).suffix("s")).changed() {
+                                self.settings_dirty = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Secondary Advanced Section (Raw TOML as fallback only)
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Advanced Configuration (Secondary)").size(13.0).strong());
+                    ui.label(
+                        RichText::new(format!("{}", self.cfg_path.display()))
+                            .monospace()
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Clear").clicked() {
-                        self.dispatch(UiAction::ClearLogs, false);
+                    if ui
+                        .button("Open cloudstream.toml (Advanced)")
+                        .on_hover_text("Secondary power-user fallback to inspect or hand-edit the raw TOML file.")
+                        .clicked()
+                    {
+                        open_path_in_shell(&self.cfg_path.to_string_lossy());
                     }
                 });
             });
-            ui.add_space(6.0);
-            let logs: Vec<String> = self.snap.state.logs.iter().cloned().collect();
-            egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
-                if logs.is_empty() {
-                    ui.label(RichText::new("No activity yet.").color(TEXT_MUTED));
-                } else {
-                    for line in logs {
-                        ui.label(RichText::new(line).monospace().size(11.5).color(TEXT_PRIMARY));
-                    }
-                }
-            });
         });
     }
 
-    fn render_about(&mut self, ui: &mut egui::Ui) {
+    fn render_logs(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        let logs: Vec<String> = self.snap.state.logs.iter().cloned().collect();
+        let logs_dir = self.logs_dir.clone();
+
+        ui.label(RichText::new("Activity Logs").size(22.0).strong());
+        ui.label(
+            RichText::new("Live in-RAM event ring buffer (last 200 events) plus quick access to on-disk engine logs.")
+                .size(12.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Open Engine Logs Folder").color(p.text_on_accent).strong())
+                        .fill(p.accent_cyan),
+                )
+                .on_hover_text("Opens rcd.log and winfsp_mount.log folder")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let _ = std::fs::create_dir_all(&logs_dir);
+                open_path_in_shell(&logs_dir.to_string_lossy());
+            }
+            if ui.button("Copy All Logs").clicked() {
+                ui.ctx().copy_text(logs.join("\n"));
+                self.toast_msg = Some(format!("Copied {} log lines to clipboard.", logs.len()));
+            }
+            if ui.button("Clear Logs").clicked() {
+                self.dispatch(UiAction::ClearLogs, false);
+            }
+        });
+
+        ui.add_space(10.0);
+
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Live Events ({})", logs.len())).size(14.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Disk logs: {}", logs_dir.display()))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            egui::Frame::none()
+                .fill(p.bg_chart)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::same(10.0))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(430.0)
+                        .max_height(470.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if logs.is_empty() {
+                                ui.label(
+                                    RichText::new("No activity recorded yet. Sync events, thermal guard transitions, and config saves appear here.")
+                                        .color(p.text_muted),
+                                );
+                            } else {
+                                for line in &logs {
+                                    ui.label(RichText::new(line).monospace().size(11.5).color(p.text_primary));
+                                }
+                            }
+                        });
+                });
+        });
+    }
+
+    fn render_about(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let st = self.snap.state.clone();
         let winfsp_ok = winfsp::is_winfsp_installed();
 
         // Hero Identity Card
-        card_frame().show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.image(egui::load::SizedTexture::new(
                     self.logo_tex.id(),
@@ -1095,24 +2338,24 @@ impl CloudStreamGui {
                             RichText::new("CloudStream")
                                 .size(24.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(p.text_primary),
                         );
                         ui.add_space(8.0);
-                        pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), ACCENT_CYAN);
-                        pill(ui, "Apache-2.0", ACCENT_EMERALD);
-                        pill(ui, &platform_badge_label(), ACCENT_VIOLET);
+                        pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), p.accent_cyan, p.is_dark);
+                        pill(ui, "Apache-2.0", p.accent_emerald, p.is_dark);
+                        pill(ui, &platform_badge_label(), p.accent_violet, p.is_dark);
                     });
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Lightweight, zero-bloat Rust cloud streaming, Smart Sync, and universal SSD Thermal Guard for Windows, Linux & macOS.")
                             .size(13.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Copyright © 2026 Rahul Raj  •  Licensed under the Apache License, Version 2.0")
                             .size(11.5)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                 });
             });
@@ -1121,13 +2364,13 @@ impl CloudStreamGui {
         ui.add_space(12.0);
 
         // Official Web Links & Resources
-        card_frame().show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
             ui.label(RichText::new("Official Links & Documentation").size(15.0).strong());
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Open project resources, guides, release downloads, and issue tracking in your default browser.")
                     .size(12.0)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
             );
             ui.add_space(10.0);
 
@@ -1137,9 +2380,9 @@ impl CloudStreamGui {
                         egui::Button::new(
                             RichText::new("GitHub Repository  ↗")
                                 .strong()
-                                .color(Color32::BLACK),
+                                .color(p.text_on_accent),
                         )
-                        .fill(ACCENT_CYAN)
+                        .fill(p.accent_cyan)
                         .min_size(Vec2::new(165.0, 34.0)),
                     )
                     .clicked()
@@ -1193,7 +2436,7 @@ impl CloudStreamGui {
                 RichText::new(URL_REPO)
                     .monospace()
                     .size(11.5)
-                    .color(ACCENT_CYAN),
+                    .color(p.accent_cyan),
             );
         });
 
@@ -1201,7 +2444,7 @@ impl CloudStreamGui {
 
         // Two-Column Bottom Row: Environment Diagnostics + Open-Source Credits
         ui.columns(2, |cols| {
-            card_frame().show(&mut cols[0], |ui| {
+            card_frame(p).show(&mut cols[0], |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Environment & Diagnostics").size(15.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1238,7 +2481,7 @@ impl CloudStreamGui {
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Version").size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("Version").size(12.0).color(p.text_muted));
                         ui.label(
                             RichText::new(format!("CloudStream v{}", env!("CARGO_PKG_VERSION")))
                                 .size(12.0)
@@ -1246,30 +2489,27 @@ impl CloudStreamGui {
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("Platform").size(12.0).color(TEXT_MUTED));
-                        ui.label(
-                            RichText::new(platform_badge_label())
-                                .size(12.0),
-                        );
+                        ui.label(RichText::new("Platform").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new(platform_badge_label()).size(12.0));
                         ui.end_row();
 
-                        ui.label(RichText::new("rclone Backend").size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("rclone Backend").size(12.0).color(p.text_muted));
                         ui.label(RichText::new(&self.rclone_version).size(12.0));
                         ui.end_row();
 
                         ui.label(
                             RichText::new(format!("{} Runtime", winfsp::mount_engine_name()))
                                 .size(12.0)
-                                .color(TEXT_MUTED),
+                                .color(p.text_muted),
                         );
                         ui.label(
                             RichText::new(if winfsp_ok { "Available" } else { "Not detected" })
                                 .size(12.0)
-                                .color(if winfsp_ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                                .color(if winfsp_ok { p.accent_emerald } else { p.accent_amber }),
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("SSD Telemetry").size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("SSD Telemetry").size(12.0).color(p.text_muted));
                         let t_lbl = st
                             .latest_thermal
                             .as_ref()
@@ -1280,7 +2520,7 @@ impl CloudStreamGui {
                     });
             });
 
-            card_frame().show(&mut cols[1], |ui| {
+            card_frame(p).show(&mut cols[1], |ui| {
                 ui.label(RichText::new("Powered By & Credits").size(15.0).strong());
                 ui.add_space(8.0);
 
@@ -1309,7 +2549,7 @@ impl CloudStreamGui {
                                 RichText::new(format!("{}  ↗", name))
                                     .size(13.0)
                                     .strong()
-                                    .color(ACCENT_CYAN),
+                                    .color(p.accent_cyan),
                             )
                             .sense(Sense::click()),
                         );
@@ -1318,7 +2558,7 @@ impl CloudStreamGui {
                         }
                         lbl.on_hover_cursor(egui::CursorIcon::PointingHand);
                     });
-                    ui.label(RichText::new(desc).size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
                     ui.add_space(6.0);
                 }
             });
@@ -1327,15 +2567,15 @@ impl CloudStreamGui {
 }
 
 /// Custom sidebar navigation button with active cyan left-accent bar and crisp vector icon.
-fn draw_nav_item(ui: &mut egui::Ui, tab: Tab, label: &str, selected: bool) -> bool {
-    let desired = Vec2::new(196.0, 36.0);
+fn draw_nav_item(ui: &mut egui::Ui, tab: Tab, label: &str, selected: bool, p: &ThemePalette) -> bool {
+    let desired = Vec2::new(198.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hovered = resp.hovered();
 
     let bg = if selected {
-        BG_NAV_ACTIVE
+        p.bg_nav_active
     } else if hovered {
-        BG_NAV_HOVER
+        p.bg_nav_hover
     } else {
         Color32::TRANSPARENT
     };
@@ -1345,16 +2585,15 @@ fn draw_nav_item(ui: &mut egui::Ui, tab: Tab, label: &str, selected: bool) -> bo
 
     if selected {
         let bar = Rect::from_min_max(
-            Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 7.0),
+            Pos2::new(rect.left() + 2.0, rect.top() + 6.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 6.0),
         );
-        painter.rect_filled(bar, Rounding::same(2.0), ACCENT_CYAN);
+        painter.rect_filled(bar, Rounding::same(2.0), p.accent_cyan);
     }
 
-    let icon_col = if selected { ACCENT_CYAN } else { TEXT_MUTED };
-    let text_col = if selected { TEXT_PRIMARY } else { Color32::from_rgb(203, 213, 225) };
+    let icon_col = if selected { p.accent_cyan } else { p.text_muted };
+    let text_col = if selected { p.text_primary } else { p.text_secondary };
 
-    // Crisp 14x14 vector icon aligned inside the left side of the button
     let icon_center = Pos2::new(rect.left() + 21.0, rect.center().y);
     draw_tab_icon(painter, tab, icon_center, icon_col);
 
@@ -1373,14 +2612,12 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
     let st = Stroke::new(1.5_f32, col);
     match tab {
         Tab::Dashboard => {
-            // 2x2 grid icon
             for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {
                 let r = Rect::from_min_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(4.5));
                 painter.rect_stroke(r, Rounding::same(1.0), st);
             }
         }
         Tab::Telemetry => {
-            // Pulse / waveform line
             let pts = vec![
                 Pos2::new(c.x - 6.5, c.y + 2.0),
                 Pos2::new(c.x - 3.0, c.y + 2.0),
@@ -1392,14 +2629,12 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
             painter.add(egui::Shape::line(pts, st));
         }
         Tab::SmartSync => {
-            // Two opposing sync arrows
             painter.line_segment([Pos2::new(c.x - 5.5, c.y - 2.5), Pos2::new(c.x + 5.5, c.y - 2.5)], st);
             painter.line_segment([Pos2::new(c.x + 2.5, c.y - 5.0), Pos2::new(c.x + 5.5, c.y - 2.5)], st);
             painter.line_segment([Pos2::new(c.x - 5.5, c.y + 2.5), Pos2::new(c.x + 5.5, c.y + 2.5)], st);
             painter.line_segment([Pos2::new(c.x - 2.5, c.y + 5.0), Pos2::new(c.x - 5.5, c.y + 2.5)], st);
         }
         Tab::PerformanceThermal => {
-            // Shield / gauge silhouette
             let pts = vec![
                 Pos2::new(c.x, c.y - 6.0),
                 Pos2::new(c.x + 5.5, c.y - 3.5),
@@ -1411,8 +2646,7 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
             ];
             painter.add(egui::Shape::line(pts, st));
         }
-        Tab::SettingsLogs => {
-            // Horizontal sliders
+        Tab::Settings => {
             for (dy, knob_x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -1.0)] {
                 painter.line_segment(
                     [Pos2::new(c.x - 6.0, c.y + dy), Pos2::new(c.x + 6.0, c.y + dy)],
@@ -1421,8 +2655,15 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
                 painter.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), 2.0, col);
             }
         }
+        Tab::Logs => {
+            // Terminal / log document lines icon
+            let box_r = Rect::from_center_size(c, Vec2::new(12.0, 12.0));
+            painter.rect_stroke(box_r, Rounding::same(2.0), st);
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y - 2.5)], Stroke::new(1.2, col));
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y + 0.3), Pos2::new(c.x + 3.5, c.y + 0.3)], Stroke::new(1.2, col));
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y + 3.0), Pos2::new(c.x + 1.2, c.y + 3.0)], Stroke::new(1.2, col));
+        }
         Tab::About => {
-            // Info circle ("i")
             painter.circle_stroke(c, 6.0, st);
             painter.circle_filled(Pos2::new(c.x, c.y - 2.6), 1.1, col);
             painter.line_segment([Pos2::new(c.x, c.y - 0.3), Pos2::new(c.x, c.y + 3.4)], st);
@@ -1431,13 +2672,18 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, c: Pos2, col: Color32) {
 }
 
 /// Custom zero-bloat vector line chart for SSD Peak/Controller & NAND temperatures with threshold guides.
-fn draw_temp_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], thresholds: Option<(i32, i32, i32)>) {
+fn draw_temp_chart(
+    ui: &mut egui::Ui,
+    samples: &[TelemetrySample],
+    thresholds: Option<(i32, i32, i32)>,
+    p: &ThemePalette,
+) {
     let desired = Vec2::new(ui.available_width(), 170.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(12, 18, 30));
-    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, BORDER_SUBTLE));
+    painter.rect_filled(rect, Rounding::same(6.0), p.bg_chart);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border_subtle));
 
     let min_t = 25.0f32;
     let max_t = 90.0f32;
@@ -1446,33 +2692,31 @@ fn draw_temp_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], thresholds: O
         rect.bottom() - 16.0 - frac * (rect.height() - 28.0)
     };
 
-    // Grid lines
     for deg in [30, 45, 60, 75, 85] {
         let y = map_y(deg as f32);
         painter.line_segment(
             [Pos2::new(rect.left() + 34.0, y), Pos2::new(rect.right() - 8.0, y)],
-            Stroke::new(0.6_f32, Color32::from_rgb(30, 41, 59)),
+            Stroke::new(0.7_f32, p.grid_line),
         );
         painter.text(
             Pos2::new(rect.left() + 6.0, y),
             egui::Align2::LEFT_CENTER,
             format!("{}°", deg),
             FontId::monospace(10.0),
-            TEXT_MUTED,
+            p.text_muted,
         );
     }
 
-    // Threshold guides
     if let Some((soft, pause, _)) = thresholds {
         let ys = map_y(soft as f32);
         let yp = map_y(pause as f32);
         painter.line_segment(
             [Pos2::new(rect.left() + 34.0, ys), Pos2::new(rect.right() - 8.0, ys)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 130)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(p.accent_amber.r(), p.accent_amber.g(), p.accent_amber.b(), 140)),
         );
         painter.line_segment(
             [Pos2::new(rect.left() + 34.0, yp), Pos2::new(rect.right() - 8.0, yp)],
-            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(251, 113, 133, 160)),
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(p.accent_coral.r(), p.accent_coral.g(), p.accent_coral.b(), 165)),
         );
     }
 
@@ -1482,7 +2726,7 @@ fn draw_temp_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], thresholds: O
             egui::Align2::CENTER_CENTER,
             "Enable 'Record Live History' above to plot SSD temperatures over time",
             FontId::proportional(12.5),
-            TEXT_MUTED,
+            p.text_muted,
         );
         return;
     }
@@ -1502,10 +2746,9 @@ fn draw_temp_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], thresholds: O
         .map(|(i, s)| Pos2::new(plot_left + i as f32 * step, map_y(s.composite_temp_c as f32)))
         .collect();
 
-    painter.add(egui::Shape::line(comp_pts, Stroke::new(1.8_f32, ACCENT_CYAN)));
-    painter.add(egui::Shape::line(peak_pts, Stroke::new(2.2_f32, ACCENT_AMBER)));
+    painter.add(egui::Shape::line(comp_pts, Stroke::new(1.8_f32, p.accent_cyan)));
+    painter.add(egui::Shape::line(peak_pts, Stroke::new(2.2_f32, p.accent_amber)));
 
-    // Hover crosshair tooltip
     if let Some(pos) = response.hover_pos() {
         let idx = (((pos.x - plot_left) / step).round() as isize)
             .clamp(0, (samples.len() - 1) as isize) as usize;
@@ -1513,7 +2756,7 @@ fn draw_temp_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], thresholds: O
         let x = plot_left + idx as f32 * step;
         painter.line_segment(
             [Pos2::new(x, rect.top() + 4.0), Pos2::new(x, rect.bottom() - 4.0)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(241, 245, 249, 90)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(p.text_primary.r(), p.text_primary.g(), p.text_primary.b(), 90)),
         );
         response.on_hover_text(format!(
             "{}\nPeak/Controller: {}°C  |  NAND: {}°C\nRead: {:.2} MB/s  |  Write: {:.2} MB/s",
@@ -1527,13 +2770,13 @@ fn draw_temp_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], thresholds: O
 }
 
 /// Custom zero-bloat vector bar chart for SSD Read & Write throughput (MB/s).
-fn draw_throughput_chart(ui: &mut egui::Ui, samples: &[TelemetrySample]) {
+fn draw_throughput_chart(ui: &mut egui::Ui, samples: &[TelemetrySample], p: &ThemePalette) {
     let desired = Vec2::new(ui.available_width(), 120.0);
     let (rect, _response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(12, 18, 30));
-    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, BORDER_SUBTLE));
+    painter.rect_filled(rect, Rounding::same(6.0), p.bg_chart);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border_subtle));
 
     if samples.is_empty() {
         painter.text(
@@ -1541,7 +2784,7 @@ fn draw_throughput_chart(ui: &mut egui::Ui, samples: &[TelemetrySample]) {
             egui::Align2::CENTER_CENTER,
             "No throughput samples recorded yet",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            p.text_muted,
         );
         return;
     }
@@ -1561,14 +2804,14 @@ fn draw_throughput_chart(ui: &mut egui::Ui, samples: &[TelemetrySample]) {
         egui::Align2::LEFT_CENTER,
         format!("{:.0}M", max_mb),
         FontId::monospace(10.0),
-        TEXT_MUTED,
+        p.text_muted,
     );
     painter.text(
         Pos2::new(rect.left() + 6.0, base_y),
         egui::Align2::LEFT_CENTER,
         "0M",
         FontId::monospace(10.0),
-        TEXT_MUTED,
+        p.text_muted,
     );
 
     let bar_slot = (plot_w / (samples.len() as f32)).max(2.0);
@@ -1583,7 +2826,7 @@ fn draw_throughput_chart(ui: &mut egui::Ui, samples: &[TelemetrySample]) {
             painter.rect_filled(
                 Rect::from_min_max(Pos2::new(x, base_y - rh), Pos2::new(x + bar_w, base_y)),
                 Rounding::same(1.0),
-                ACCENT_EMERALD,
+                p.accent_emerald,
             );
         }
         if wh > 0.5 {
@@ -1593,7 +2836,7 @@ fn draw_throughput_chart(ui: &mut egui::Ui, samples: &[TelemetrySample]) {
                     Pos2::new(x + bar_w * 2.0 + 1.0, base_y),
                 ),
                 Rounding::same(1.0),
-                ACCENT_VIOLET,
+                p.accent_violet,
             );
         }
     }
