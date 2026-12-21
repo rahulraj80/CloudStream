@@ -97,6 +97,9 @@ pub enum UiAction {
     SaveRemotesAndReload {
         remotes: Vec<RemoteProfile>,
     },
+    RemoveRemoteCleanup {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,6 +666,42 @@ fn apply_action(
                 ActionResponse {
                     ok: true,
                     message: "Saved cloud accounts & streaming settings; reloading drives live!".into(),
+                }
+            } else {
+                resp
+            }
+        }
+        UiAction::RemoveRemoteCleanup { name } => {
+            let removed = {
+                let mut c = cfg.lock().unwrap();
+                c.remove_remote_and_mappings(&name)
+            };
+            if let Some(ref prof) = removed {
+                if prof.cfapi_enabled && !prof.cfapi_sync_root.trim().is_empty() {
+                    let _ = crate::cfapi::unregister_sync_root_path(&prof.cfapi_sync_root);
+                }
+            }
+            {
+                let mut st = state.lock().unwrap();
+                st.active_mounts
+                    .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                st.active_cfapi_roots
+                    .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                st.mount_errors
+                    .retain(|k, _| !k.eq_ignore_ascii_case(&name));
+                st.winfsp_mounted = !st.active_mounts.is_empty();
+                st.cfapi_connected = !st.active_cfapi_roots.is_empty();
+                st.push_log(format!(
+                    "Removed cloud account '{}' and cleaned up mounts/mappings.",
+                    name
+                ));
+            }
+            let resp = persist_config(cfg, cfg_path, state);
+            let _ = engine_tx.send(EngineControlCmd::Reload);
+            if resp.ok {
+                ActionResponse {
+                    ok: true,
+                    message: format!("Removed '{}' and reloaded drives cleanly.", name),
                 }
             } else {
                 resp

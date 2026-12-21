@@ -651,6 +651,36 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn clean_secondary_account_paths(
+        remote_name: &str,
+        primary_offline_root: &str,
+        primary_cfapi_root: &str,
+    ) -> (String, String) {
+        let seg = sanitize_segment(remote_name);
+        let fallback_home = BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let off_parent = Path::new(primary_offline_root.trim_end_matches(&['\\', '/'][..]))
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| fallback_home.clone());
+        let cf_parent = Path::new(primary_cfapi_root.trim_end_matches(&['\\', '/'][..]))
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or(fallback_home);
+        let offline_root = off_parent
+            .join(format!("CloudStream_Offline_{}", seg))
+            .to_string_lossy()
+            .into_owned();
+        let cfapi_root = cf_parent
+            .join(format!("CloudStream - {}", seg))
+            .to_string_lossy()
+            .into_owned();
+        (offline_root, cfapi_root)
+    }
+
     /// Normalizes `self.remotes` while preserving 100% backward compatibility with legacy single-remote fields.
     pub fn normalize_remotes(&mut self) {
         let base_offline = self.bisync.offline_root.trim_end_matches(&['\\', '/'][..]).to_string();
@@ -698,21 +728,21 @@ impl AppConfig {
                 };
             }
             if r.offline_root.trim().is_empty() {
+                let (clean_off, _) =
+                    Self::clean_secondary_account_paths(&r.name, &base_offline, &base_cfapi);
                 r.offline_root = if idx == 0 {
                     self.bisync.offline_root.clone()
-                } else if !base_offline.is_empty() {
-                    format!("{}_{}", base_offline, sanitize_segment(&r.name))
                 } else {
-                    format!("CloudStream_Offline_{}", sanitize_segment(&r.name))
+                    clean_off
                 };
             }
             if r.cfapi_sync_root.trim().is_empty() {
+                let (_, clean_cf) =
+                    Self::clean_secondary_account_paths(&r.name, &base_offline, &base_cfapi);
                 r.cfapi_sync_root = if idx == 0 {
                     self.cfapi.sync_root_path.clone()
-                } else if !base_cfapi.is_empty() {
-                    format!("{} - {}", base_cfapi, sanitize_segment(&r.name))
                 } else {
-                    format!("CloudStream - {}", sanitize_segment(&r.name))
+                    clean_cf
                 };
             }
             if r.mount_target.trim().is_empty() {
@@ -877,19 +907,20 @@ impl AppConfig {
                     vec![(profile.clone(), rel, local_path)]
                 } else {
                     // Fallback to remote name even if not yet listed in `remotes`
+                    let (clean_off, _) = Self::clean_secondary_account_paths(
+                        &target_key,
+                        &cfg.bisync.offline_root,
+                        &cfg.cfapi.sync_root_path,
+                    );
                     let fallback = RemoteProfile {
                         name: target_key.clone(),
                         sync_enabled: true,
                         mount_enabled: false,
                         mount_target: String::new(),
-                        volume_name: format!("CloudStream - {}", target_key),
+                        volume_name: format!("CloudStream ({})", target_key),
                         cfapi_enabled: false,
                         cfapi_sync_root: String::new(),
-                        offline_root: format!(
-                            "{}_{}",
-                            cfg.bisync.offline_root.trim_end_matches(&['\\', '/'][..]),
-                            sanitize_segment(&target_key)
-                        ),
+                        offline_root: clean_off,
                     };
                     let lp = join_local(&fallback.offline_root);
                     vec![(fallback, rel, lp)]
@@ -909,6 +940,88 @@ impl AppConfig {
             }
         }
         out
+    }
+
+    /// Returns the number of configured offline folders actively synced for `remote_name`.
+    pub fn count_offline_folders_for_remote(&self, remote_name: &str) -> usize {
+        let sync_on = self
+            .remotes
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(remote_name))
+            .map(|r| r.sync_enabled)
+            .unwrap_or(true);
+        if !sync_on {
+            return 0;
+        }
+        let all = self.all_offline_folders();
+        if self.bisync.mapping_mode == FolderMappingMode::MirrorAll {
+            return all.len();
+        }
+        all.iter()
+            .filter(|f| {
+                let a = self.assigned_remote_for(f);
+                a == "*" || a.eq_ignore_ascii_case(remote_name)
+            })
+            .count()
+    }
+
+    /// Removes `remote_name` from `remotes` and prunes exclusive folder mappings assigned to it.
+    /// Returns the removed `RemoteProfile` if one existed (used to unregister CFAPI roots).
+    pub fn remove_remote_and_mappings(&mut self, remote_name: &str) -> Option<RemoteProfile> {
+        let removed = self
+            .remotes
+            .iter()
+            .position(|r| r.name.eq_ignore_ascii_case(remote_name))
+            .map(|idx| self.remotes.remove(idx));
+
+        let mut exclusive_folders: Vec<String> = Vec::new();
+        for tier in &self.bisync.tiers {
+            for f in &tier.folders {
+                let has_prefix = matches!(
+                    Self::parse_folder_entry(f).0,
+                    Some(rem) if rem.eq_ignore_ascii_case(remote_name)
+                );
+                let mapped_exclusive = self
+                    .bisync
+                    .folder_remotes
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(f) && v.eq_ignore_ascii_case(remote_name));
+                if has_prefix || mapped_exclusive {
+                    exclusive_folders.push(f.clone());
+                }
+            }
+        }
+
+        if !exclusive_folders.is_empty() {
+            for tier in &mut self.bisync.tiers {
+                tier.folders.retain(|f| {
+                    !exclusive_folders
+                        .iter()
+                        .any(|ex| ex.eq_ignore_ascii_case(f))
+                });
+            }
+            for ex in &exclusive_folders {
+                self.bisync
+                    .folder_remotes
+                    .retain(|k, _| !k.eq_ignore_ascii_case(ex));
+                self.smart_sync
+                    .pinned_tiers
+                    .retain(|k, _| !k.eq_ignore_ascii_case(ex));
+            }
+        }
+        self.bisync
+            .folder_remotes
+            .retain(|_, v| !v.eq_ignore_ascii_case(remote_name));
+
+        if self.rclone.remote_name.eq_ignore_ascii_case(remote_name) {
+            self.rclone.remote_name = self
+                .remotes
+                .first()
+                .map(|r| r.name.clone())
+                .unwrap_or_default();
+        }
+        self.normalize_remotes();
+        removed
     }
 
     /// Finds the primary remote profile (index 0).

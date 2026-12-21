@@ -199,6 +199,8 @@ pub struct DetectedRemote {
     pub source: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub has_auth: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,6 +715,77 @@ pub fn available_windows_drive_letters() -> Vec<String> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Suggests a provider-aware free drive letter on Windows (e.g. `G:` for Google Drive,
+/// `O:` for OneDrive, `M:` for MEGA) or a unique mount folder on Linux/macOS.
+pub fn suggest_drive_letter_for_remote(
+    remote_name: &str,
+    provider_type: &str,
+    used_targets: &[String],
+) -> String {
+    #[cfg(windows)]
+    {
+        let ptype = provider_type.to_ascii_lowercase();
+        let preferred_for_provider: Option<&str> = match ptype.as_str() {
+            "drive" | "google cloud storage" => Some("G:"),
+            "onedrive" => Some("O:"),
+            "mega" => Some("M:"),
+            "pcloud" => Some("P:"),
+            "webdav" => Some("N:"),
+            "dropbox" => Some("D:"),
+            "box" => Some("B:"),
+            "s3" | "b2" | "sftp" | "smb" => Some("S:"),
+            _ => None,
+        };
+        if let Some(pref) = preferred_for_provider {
+            let free = available_windows_drive_letters();
+            let taken = used_targets.iter().any(|u| u.eq_ignore_ascii_case(pref));
+            if !taken && free.iter().any(|f| f.eq_ignore_ascii_case(pref)) {
+                return pref.to_string();
+            }
+        }
+        let _ = remote_name;
+        suggest_next_drive_letter(used_targets)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = provider_type;
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        if used_targets.is_empty() {
+            return format!("{}/CloudStream", home);
+        }
+        let clean = crate::config::sanitize_segment(remote_name);
+        let cand = format!("{}/CloudStream_{}", home, clean);
+        if !used_targets.iter().any(|u| u == &cand) {
+            return cand;
+        }
+        suggest_next_drive_letter(used_targets)
+    }
+}
+
+/// Returns a plain-English label and short hint for common raw `rclone.conf` option keys.
+pub fn friendly_rclone_option_label(key: &str) -> (&'static str, &'static str) {
+    match key.to_ascii_lowercase().as_str() {
+        "client_id" => ("OAuth Client ID", "Your personal developer app ID (blank = rclone default)"),
+        "scope" => ("Access Scope", "Permissions granted to rclone (e.g. drive)"),
+        "root_folder_id" => ("Root Folder ID", "Optional cloud folder ID to treat as the drive root"),
+        "team_drive" => ("Shared / Team Drive ID", "Leave blank for personal My Drive"),
+        "drive_id" => ("OneDrive / SharePoint Drive ID", "Detected automatically during sign-in"),
+        "drive_type" => ("Account Type", "personal, business, or documentLibrary"),
+        "region" => ("Cloud Region", "Bucket or service region (e.g. auto, us-east-1)"),
+        "endpoint" => ("Custom Endpoint URL", "Used by R2, MinIO, Wasabi & S3-compatible hosts"),
+        "provider" => ("Storage Provider", "S3-compatible vendor name (AWS, Cloudflare, etc.)"),
+        "url" => ("Server URL", "WebDAV / Nextcloud / server base URL"),
+        "vendor" => ("Server Type", "nextcloud, owncloud, sharepoint, or other"),
+        "user" => ("Username / Email", "Account login identifier"),
+        "host" => ("Host / IP Address", "Server hostname or LAN IP"),
+        "port" => ("Port", "Network port (e.g. 22 for SFTP, 445 for SMB)"),
+        "domain" => ("Domain / Workgroup", "Windows / SMB workgroup name"),
+        "key_file" => ("Private Key Path", "Path to SSH private key file"),
+        "env_auth" => ("Use Environment Credentials", "true / false"),
+        _ => ("", "Advanced rclone backend option"),
     }
 }
 
@@ -1394,6 +1467,7 @@ pub fn install_thermal_daemon_elevated(cfg_path: &Path) -> Result<String> {
 }
 
 /// Triggers a UAC-elevated `cloudstream install-thermal-daemon` call from the non-admin GUI (zero PowerShell needed!).
+#[allow(dead_code)]
 pub fn trigger_elevated_thermal_helper_install(cfg_path: &Path) -> Result<String> {
     #[cfg(windows)]
     {
@@ -1477,7 +1551,44 @@ pub fn list_remotes(bin: &str, config_path: &str) -> Result<Vec<DetectedRemote>>
         }
         return Err(anyhow!("rclone listremotes failed: {}", stderr.trim()));
     }
-    let parsed: Vec<DetectedRemote> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let mut parsed: Vec<DetectedRemote> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+
+    // Best-effort check whether each remote has credentials saved so half-created stubs never auto-mount.
+    let dump_map = new_rclone_cmd(bin, config_path)
+        .args(["config", "dump"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+
+    const AUTH_KEYS: &[&str] = &[
+        "token",
+        "pass",
+        "user",
+        "access_key_id",
+        "secret_access_key",
+        "account",
+        "key",
+        "host",
+        "url",
+        "key_file",
+    ];
+    for d in &mut parsed {
+        let rt = d.remote_type.to_ascii_lowercase();
+        if rt == "local" || rt == "alias" {
+            d.has_auth = true;
+            continue;
+        }
+        d.has_auth = match dump_map.as_ref().and_then(|v| v.get(&d.name)).and_then(|o| o.as_object()) {
+            Some(obj) => AUTH_KEYS.iter().any(|k| {
+                obj.get(*k)
+                    .and_then(|val| val.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            }),
+            None => true,
+        };
+    }
     Ok(parsed)
 }
 
@@ -2029,5 +2140,53 @@ mod tests {
         assert!(is_installed_up_to_date("0.6.2", "v0.6.1"));
         assert!(!is_installed_up_to_date("0.6.1", "v0.6.2"));
         assert!(!is_installed_up_to_date("Checking...", "v1.73.5"));
+    }
+
+    #[test]
+    fn clean_paths_and_remove_remote_mappings() {
+        let (off, cf) = crate::config::AppConfig::clean_secondary_account_paths(
+            "gdrive",
+            r"C:\Users\Alex\OneDrive_Offline",
+            r"C:\Users\Alex\CloudStream",
+        );
+        assert!(off.ends_with("CloudStream_Offline_gdrive"), "got {}", off);
+        assert!(!off.contains("OneDrive_Offline_gdrive"), "got {}", off);
+        assert!(cf.ends_with("CloudStream - gdrive"), "got {}", cf);
+
+        let mut cfg = crate::config::AppConfig::default_for_current_user();
+        cfg.remotes = vec![
+            crate::config::RemoteProfile {
+                name: "onedrive".into(),
+                sync_enabled: true,
+                mount_enabled: true,
+                mount_target: "O:".into(),
+                volume_name: "OneDrive".into(),
+                cfapi_enabled: true,
+                cfapi_sync_root: r"C:\Users\Alex\CloudStream".into(),
+                offline_root: r"C:\Users\Alex\OneDrive_Offline".into(),
+            },
+            crate::config::RemoteProfile {
+                name: "gdrive".into(),
+                sync_enabled: true,
+                mount_enabled: true,
+                mount_target: "G:".into(),
+                volume_name: "Google Drive".into(),
+                cfapi_enabled: false,
+                cfapi_sync_root: cf,
+                offline_root: off,
+            },
+        ];
+        cfg.bisync.tiers[0].folders = vec!["SharedDocs".into(), "WorkDrive".into(), "SharedAll".into()];
+        cfg.set_folder_remote("WorkDrive", "gdrive");
+        cfg.set_folder_remote("SharedAll", "*");
+        cfg.smart_sync.set_pinned_tier("WorkDrive", Some("tier0".into()));
+
+        assert_eq!(cfg.count_offline_folders_for_remote("gdrive"), 2);
+        let removed = cfg.remove_remote_and_mappings("gdrive");
+        assert!(removed.is_some());
+        assert_eq!(cfg.remotes.len(), 1);
+        assert_eq!(cfg.bisync.tiers[0].folders, vec!["SharedDocs", "SharedAll"]);
+        assert!(cfg.smart_sync.pinned_tier_key("WorkDrive").is_none());
+        assert_eq!(cfg.assigned_remote_for("SharedAll"), "*");
     }
 }

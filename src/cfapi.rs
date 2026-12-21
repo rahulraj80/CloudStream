@@ -170,13 +170,21 @@ pub fn register_sync_root(cfg: &CfApiConfig) -> Result<()> {
     register_sync_root_for_remote(cfg, &cfg.sync_root_path, &cfg.display_name, None)
 }
 
-/// Unregisters the Windows Cloud Files Sync Root.
-pub fn unregister_sync_root(cfg: &CfApiConfig) -> Result<()> {
-    let root_w = to_wide_null(&cfg.sync_root_path);
+/// Unregisters a Windows Cloud Files Sync Root by local folder path.
+pub fn unregister_sync_root_path(sync_root_path: &str) -> Result<()> {
+    if sync_root_path.trim().is_empty() {
+        return Ok(());
+    }
+    let root_w = to_wide_null(sync_root_path);
     unsafe { CfUnregisterSyncRoot(PCWSTR(root_w.as_ptr())) }
         .map_err(|e| anyhow!("CfUnregisterSyncRoot failed: {}", e))?;
-    info!("Unregistered CFAPI Sync Root at {}", cfg.sync_root_path);
+    info!("Unregistered CFAPI Sync Root at {}", sync_root_path);
     Ok(())
+}
+
+/// Unregisters the Windows Cloud Files Sync Root.
+pub fn unregister_sync_root(cfg: &CfApiConfig) -> Result<()> {
+    unregister_sync_root_path(&cfg.sync_root_path)
 }
 
 /// Optional explicit top-level placeholder pre-population (CLI `register-root`).
@@ -801,7 +809,8 @@ unsafe extern "system" fn on_notify_dehydrate(
 
 #[cfg(windows)]
 pub use imp::{
-    populate_directory, register_sync_root, set_pin_state, unregister_sync_root, CfApiConnection,
+    populate_directory, register_sync_root, set_pin_state, unregister_sync_root,
+    unregister_sync_root_path, CfApiConnection,
 };
 
 #[cfg(not(windows))]
@@ -849,6 +858,10 @@ mod non_windows {
         Err(anyhow!("CFAPI Sync Root is Windows-only."))
     }
 
+    pub fn unregister_sync_root_path(_sync_root_path: &str) -> Result<()> {
+        Ok(())
+    }
+
     pub async fn populate_directory(
         _cfg: &CfApiConfig,
         _backend: &RcloneBackend,
@@ -866,5 +879,6 @@ mod non_windows {
 
 #[cfg(not(windows))]
 pub use non_windows::{
-    populate_directory, register_sync_root, set_pin_state, unregister_sync_root, CfApiConnection,
+    populate_directory, register_sync_root, set_pin_state, unregister_sync_root,
+    unregister_sync_root_path, CfApiConnection,
 };

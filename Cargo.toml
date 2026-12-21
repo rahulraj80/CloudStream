@@ -1,6 +1,6 @@
 [package]
 name = "cloudstream"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 description = "Cross-platform Rust cloud streaming, Smart Sync & universal SSD thermal guard powered by unmodified rclone (Windows CFAPI/WinFsp, Linux FUSE3/hwmon, macOS)"
 authors = ["Rahul Raj"]

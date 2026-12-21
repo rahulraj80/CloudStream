@@ -191,6 +191,7 @@ enum SetupBgEvent {
     },
     RcloneInstalled(Result<setup::UpdateOutcome<(PathBuf, String)>, String>),
     MountDriverInstalled(Result<setup::UpdateOutcome<String>, String>),
+    #[allow(dead_code)]
     ThermalHelperInstalled(Result<String, String>),
     AppUpdateChecked(Result<(String, String, bool), String>),
     TestRemoteDone { name: String, result: Result<String, String> },
@@ -224,6 +225,7 @@ struct SetupUiState {
     edit_profile_vol: String,
     edit_profile_offline: String,
     edit_profile_cfapi: String,
+    edit_show_advanced: bool,
     // Inline Update Login drawer (for non-OAuth credential providers)
     updating_login_remote: Option<(String, String)>,
     updating_login_values: BTreeMap<String, String>,
@@ -561,12 +563,14 @@ pub fn launch_gui(
                 remote_type: "onedrive".into(),
                 source: "file".into(),
                 description: "Personal OneDrive".into(),
+                has_auth: true,
             },
             DetectedRemote {
                 name: "gdrive".into(),
                 remote_type: "drive".into(),
                 source: "file".into(),
                 description: "Google Drive".into(),
+                has_auth: true,
             },
         ]
     } else {
@@ -693,6 +697,7 @@ pub fn launch_gui(
                     edit_profile_vol: String::new(),
                     edit_profile_offline: String::new(),
                     edit_profile_cfapi: String::new(),
+                    edit_show_advanced: false,
                     updating_login_remote: None,
                     updating_login_values: BTreeMap::new(),
                     updating_login_show_pw: false,
@@ -1262,6 +1267,7 @@ impl CloudStreamGui {
         self.disk_log_content = read_tail_lines(&path, 250);
     }
 
+    #[allow(dead_code)]
     fn trigger_thermal_helper_install(&mut self) {
         let cfg_p = self.cfg_path.clone();
         let (tx, rx) = channel();
@@ -1786,7 +1792,6 @@ impl CloudStreamGui {
 
     fn poll_setup_events(&mut self) {
         let mut events = Vec::new();
-        let mut clear_rx = false;
         if let Some(ref rx) = self.setup_ui.bg_rx {
             while let Ok(ev) = rx.try_recv() {
                 events.push(ev);
@@ -1802,9 +1807,9 @@ impl CloudStreamGui {
                     remotes,
                     startup_enabled,
                 } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.discovery_in_flight = false;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     self.rclone_version = prereq.rclone_version.clone();
                     self.startup_enabled = startup_enabled;
                     let apply_autodetect = self.setup_ui.pending_autodetect_apply;
@@ -1822,7 +1827,11 @@ impl CloudStreamGui {
                             true,
                         );
                     }
-                    self.reconcile_remotes_draft();
+                    let added_new_auth = self.reconcile_remotes_draft();
+                    if added_new_auth && !self.setup_ui.remotes_dirty {
+                        let draft = self.setup_ui.remotes_draft.clone();
+                        self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
+                    }
                     // Keep Step 3 default nickname collision-free
                     let cur_name = self.setup_ui.add_remote_name.clone();
                     if self
@@ -1841,8 +1850,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::RcloneInstalled(res) => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match res {
                         Ok(setup::UpdateOutcome::AlreadyUpToDate { installed_ver, .. }) => {
                             self.setup_ui.confirm_reinstall_rclone = Some(installed_ver.clone());
@@ -1877,8 +1886,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::MountDriverInstalled(res) => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match res {
                         Ok(setup::UpdateOutcome::AlreadyUpToDate { installed_ver, .. }) => {
                             self.setup_ui.confirm_reinstall_driver = Some(installed_ver.clone());
@@ -1905,9 +1914,9 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::ThermalHelperInstalled(res) => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
                     self.setup_ui.confirm_reinstall_helper = None;
-                    clear_rx = true;
                     match res {
                         Ok(msg) => {
                             self.setup_ui.prereq.thermal_helper_active = setup::check_thermal_helper_active();
@@ -1922,8 +1931,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::AppUpdateChecked(res) => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match res {
                         Ok((ver, url, up_to_date)) => {
                             self.setup_ui.app_update_status = Some((up_to_date, ver.clone(), url));
@@ -1945,8 +1954,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::TestRemoteDone { name, result } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match result {
                         Ok(msg) => {
                             self.setup_ui.remote_test_status.insert(name, (true, msg));
@@ -1957,8 +1966,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::ProvidersLoaded(res) => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match res {
                         Ok(list) => {
                             self.setup_ui.all_providers = list;
@@ -1969,8 +1978,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::EditOptionsLoaded { name, result } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match result {
                         Ok(kvs) => {
                             let prof = self
@@ -1981,6 +1990,7 @@ impl CloudStreamGui {
                             self.setup_ui.edit_profile_vol = prof.map(|r| r.volume_name.clone()).unwrap_or_default();
                             self.setup_ui.edit_profile_offline = prof.map(|r| r.offline_root.clone()).unwrap_or_default();
                             self.setup_ui.edit_profile_cfapi = prof.map(|r| r.cfapi_sync_root.clone()).unwrap_or_default();
+                            self.setup_ui.edit_show_advanced = false;
                             self.setup_ui.updating_login_remote = None;
                             self.setup_ui.editing_remote = Some(name);
                             self.setup_ui.edit_kv_draft = kvs;
@@ -1991,8 +2001,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::EditOptionsSaved { name, result } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match result {
                         Ok(()) => {
                             if let Some(prof) = self
@@ -2012,6 +2022,7 @@ impl CloudStreamGui {
                                 }
                             }
                             self.setup_ui.editing_remote = None;
+                            self.setup_ui.edit_show_advanced = false;
                             self.setup_ui.remotes_dirty = false;
                             let draft = self.setup_ui.remotes_draft.clone();
                             self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
@@ -2023,8 +2034,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::UpdateLoginDone { name, result } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match result {
                         Ok(summary) => {
                             self.setup_ui.updating_login_remote = None;
@@ -2040,18 +2051,27 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::DeleteRemoteDone { name, result } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match result {
                         Ok(()) => {
+                            self.setup_ui.detected_remotes.retain(|d| !d.name.eq_ignore_ascii_case(&name));
                             self.setup_ui.remotes_draft.retain(|r| !r.name.eq_ignore_ascii_case(&name));
                             self.setup_ui.remote_test_status.remove(&name);
                             self.setup_ui.confirm_delete_remote = None;
+                            if self.setup_ui.editing_remote.as_deref().map(|e| e.eq_ignore_ascii_case(&name)).unwrap_or(false) {
+                                self.setup_ui.editing_remote = None;
+                            }
+                            if self.setup_ui.updating_login_remote.as_ref().map(|(e, _)| e.eq_ignore_ascii_case(&name)).unwrap_or(false) {
+                                self.setup_ui.updating_login_remote = None;
+                            }
                             self.setup_ui.remotes_dirty = false;
-                            let draft = self.setup_ui.remotes_draft.clone();
-                            self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
+                            self.dispatch(UiAction::RemoveRemoteCleanup { name: name.clone() }, false);
                             self.refresh_setup_discovery();
-                            self.set_toast(ToastKind::Success, format!("Removed account '{}' from rclone.conf (cloud files untouched).", name));
+                            self.set_toast(
+                                ToastKind::Success,
+                                format!("Removed account '{}' completely (cloud files untouched).", name),
+                            );
                         }
                         Err(e) => {
                             self.set_toast(ToastKind::Error, format!("Failed removing '{}': {}", name, e));
@@ -2059,8 +2079,8 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::WizardStep(res) => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     match res {
                         Ok(prompt) => {
                             if prompt.state.trim().is_empty() {
@@ -2096,9 +2116,10 @@ impl CloudStreamGui {
                     }
                 }
                 SetupBgEvent::WizardAuthVerified { name, result } => {
+                    self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     let was_reconnect = self.setup_ui.wizard_is_reconnect;
+                    let ptype = self.setup_ui.wizard_provider_type.clone();
                     match result {
                         Ok(summary) => {
                             self.setup_ui.wizard_active = false;
@@ -2107,7 +2128,7 @@ impl CloudStreamGui {
                             self.setup_ui.wizard_answer.clear();
                             self.setup_ui.add_form_values.clear();
                             self.setup_ui.remote_test_status.insert(name.clone(), (true, summary.clone()));
-                            self.ensure_remote_profile_exists(&name);
+                            self.ensure_remote_profile_exists(&name, &ptype);
                             let draft = self.setup_ui.remotes_draft.clone();
                             self.setup_ui.remotes_dirty = false;
                             self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
@@ -2139,9 +2160,9 @@ impl CloudStreamGui {
                     subpath,
                     result,
                 } => {
+                    self.setup_ui.bg_rx = None;
                     self.browse_loading = false;
                     self.setup_ui.bg_busy_label = None;
-                    clear_rx = true;
                     self.browse_remote = remote;
                     self.browse_subpath = subpath;
                     match result {
@@ -2156,9 +2177,6 @@ impl CloudStreamGui {
                     }
                 }
             }
-        }
-        if clear_rx {
-            self.setup_ui.bg_rx = None;
         }
     }
 
@@ -2192,8 +2210,46 @@ impl CloudStreamGui {
         });
     }
 
-    fn reconcile_remotes_draft(&mut self) {
+    fn open_folder_picker_for_remote(&mut self, remote_name: &str) {
+        self.tab = Tab::SmartSync;
+        self.new_folder_remote = remote_name.to_string();
+        self.remote_filter = remote_name.to_string();
+        self.tier_filter = TierFilter::All;
+        self.browse_open = true;
+        self.browse_remote = remote_name.to_string();
+        self.browse_subpath.clear();
+        self.browse_dirs.clear();
+        self.browse_error = None;
+        if !self.setup_ui.demo_mode && self.setup_ui.bg_rx.is_none() {
+            let bin = self.setup_ui.prereq.rclone_path.clone();
+            let conf = self.snap.config.rclone.config_path.clone();
+            let rem = remote_name.to_string();
+            self.browse_loading = true;
+            let (tx, rx) = channel();
+            self.setup_ui.bg_rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = setup::list_remote_dirs(&bin, &conf, &rem, "").map_err(|e| e.to_string());
+                let _ = tx.send(SetupBgEvent::BrowseDirsDone {
+                    remote: rem,
+                    subpath: String::new(),
+                    result: res,
+                });
+            });
+        }
+    }
+
+    fn reconcile_remotes_draft(&mut self) -> bool {
+        let mut added_new_auth = false;
+        if !self.setup_ui.remotes_dirty && !self.setup_ui.detected_remotes.is_empty() {
+            let det = &self.setup_ui.detected_remotes;
+            self.setup_ui
+                .remotes_draft
+                .retain(|r| det.iter().any(|d| d.name.eq_ignore_ascii_case(&r.name)));
+        }
         for d in &self.setup_ui.detected_remotes {
+            if !d.has_auth {
+                continue;
+            }
             if !self
                 .setup_ui
                 .remotes_draft
@@ -2206,10 +2262,20 @@ impl CloudStreamGui {
                     .iter()
                     .map(|r| r.mount_target.clone())
                     .collect();
-                let next_drive = setup::suggest_next_drive_letter(&used);
+                let next_drive =
+                    setup::suggest_drive_letter_for_remote(&d.name, &d.remote_type, &used);
                 let is_first = self.setup_ui.remotes_draft.is_empty();
-                let base_off = self.snap.config.bisync.offline_root.trim_end_matches(&['\\', '/'][..]);
-                let base_cf = self.snap.config.cfapi.sync_root_path.trim_end_matches(&['\\', '/'][..]);
+                let (clean_off, clean_cf) = AppConfig::clean_secondary_account_paths(
+                    &d.name,
+                    &self.snap.config.bisync.offline_root,
+                    &self.snap.config.cfapi.sync_root_path,
+                );
+                let was_in_saved = self
+                    .snap
+                    .config
+                    .remotes
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&d.name));
                 self.setup_ui.remotes_draft.push(RemoteProfile {
                     name: d.name.clone(),
                     sync_enabled: true,
@@ -2218,25 +2284,29 @@ impl CloudStreamGui {
                     volume_name: if is_first {
                         "CloudStream".into()
                     } else {
-                        format!("CloudStream - {}", d.name)
+                        setup::friendly_provider_name(&d.remote_type)
                     },
                     cfapi_enabled: cfg!(windows) && is_first,
                     cfapi_sync_root: if is_first {
-                        base_cf.to_string()
+                        self.snap.config.cfapi.sync_root_path.clone()
                     } else {
-                        format!("{} - {}", base_cf, sanitize_segment(&d.name))
+                        clean_cf
                     },
                     offline_root: if is_first {
-                        base_off.to_string()
+                        self.snap.config.bisync.offline_root.clone()
                     } else {
-                        format!("{}_{}", base_off, sanitize_segment(&d.name))
+                        clean_off
                     },
                 });
+                if !was_in_saved {
+                    added_new_auth = true;
+                }
             }
         }
+        added_new_auth
     }
 
-    fn ensure_remote_profile_exists(&mut self, name: &str) {
+    fn ensure_remote_profile_exists(&mut self, name: &str, provider_type: &str) {
         if self
             .setup_ui
             .remotes_draft
@@ -2251,10 +2321,13 @@ impl CloudStreamGui {
             .iter()
             .map(|r| r.mount_target.clone())
             .collect();
-        let next_drive = setup::suggest_next_drive_letter(&used);
+        let next_drive = setup::suggest_drive_letter_for_remote(name, provider_type, &used);
         let is_first = self.setup_ui.remotes_draft.is_empty();
-        let base_off = self.snap.config.bisync.offline_root.trim_end_matches(&['\\', '/'][..]);
-        let base_cf = self.snap.config.cfapi.sync_root_path.trim_end_matches(&['\\', '/'][..]);
+        let (clean_off, clean_cf) = AppConfig::clean_secondary_account_paths(
+            name,
+            &self.snap.config.bisync.offline_root,
+            &self.snap.config.cfapi.sync_root_path,
+        );
         self.setup_ui.remotes_draft.push(RemoteProfile {
             name: name.to_string(),
             sync_enabled: true,
@@ -2263,18 +2336,18 @@ impl CloudStreamGui {
             volume_name: if is_first {
                 "CloudStream".into()
             } else {
-                format!("CloudStream - {}", name)
+                setup::friendly_provider_name(provider_type)
             },
             cfapi_enabled: cfg!(windows) && is_first,
             cfapi_sync_root: if is_first {
-                base_cf.to_string()
+                self.snap.config.cfapi.sync_root_path.clone()
             } else {
-                format!("{} - {}", base_cf, sanitize_segment(name))
+                clean_cf
             },
             offline_root: if is_first {
-                base_off.to_string()
+                self.snap.config.bisync.offline_root.clone()
             } else {
-                format!("{}_{}", base_off, sanitize_segment(name))
+                clean_off
             },
         });
     }
@@ -2702,6 +2775,7 @@ impl CloudStreamGui {
         let mut req_edit_load: Option<String> = None;
         let mut req_delete: Option<String> = None;
         let mut req_promote: Option<usize> = None;
+        let mut req_open_folders: Option<String> = None;
         let mut req_save_remotes = false;
 
         card_frame(p).show(ui, |ui| {
@@ -2851,9 +2925,11 @@ impl CloudStreamGui {
                                 );
                             }
 
-                            // Streaming & Offline Sync Controls per Account
+                            // Structured 3-Row Streaming & Offline Folder Mapping Controls
                             if let Some(pidx) = prof_idx {
                                 ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(5.0);
                                 let taken_by_others: Vec<String> = self
                                     .setup_ui
                                     .remotes_draft
@@ -2863,12 +2939,16 @@ impl CloudStreamGui {
                                     .map(|(_, r)| r.mount_target.clone())
                                     .collect();
                                 let drv_ready = self.setup_ui.prereq.mount_driver_installed;
+                                let mapped_count = self.snap.config.count_offline_folders_for_remote(&d.name);
+                                let is_mirror_all = self.snap.config.bisync.mapping_mode == FolderMappingMode::MirrorAll;
                                 let rem = &mut self.setup_ui.remotes_draft[pidx];
+
+                                // Row 1: On-Demand Streaming Virtual Drive
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
                                         .add_enabled(
                                             drv_ready,
-                                            egui::Checkbox::new(&mut rem.mount_enabled, format!("Stream as {} Drive:", eng_name)),
+                                            egui::Checkbox::new(&mut rem.mount_enabled, format!("Stream full cloud as {} drive:", eng_name)),
                                         )
                                         .on_disabled_hover_text(format!("Install {} in Step 1 above first to enable virtual drives.", eng_name))
                                         .changed()
@@ -2898,26 +2978,83 @@ impl CloudStreamGui {
                                         self.setup_ui.remotes_dirty = true;
                                     }
                                     if is_mounted {
-                                        if ui.small_button("Open").clicked() {
+                                        pill(ui, "Mounted", p.accent_emerald, p.is_dark);
+                                        if ui.small_button(format!("Open {}", rem.mount_target)).clicked() {
                                             open_path_in_shell(&format_mount_open_path(&rem.mount_target));
                                         }
+                                    } else if rem.mount_enabled && self.setup_ui.remotes_dirty {
+                                        pill(ui, "Unsaved — click Save & Reload *", p.accent_amber, p.is_dark);
+                                    } else if !rem.mount_enabled {
+                                        ui.label(RichText::new("(Off)").size(11.0).color(p.text_muted));
                                     }
-                                    ui.add_space(10.0);
-                                    if cfg!(windows) {
-                                        if ui.checkbox(&mut rem.cfapi_enabled, "Explorer Placeholders (Pin/Unpin)").changed() {
+                                });
+
+                                // Row 2: Windows Explorer Cloud Placeholders (CFAPI, optional)
+                                #[cfg(windows)]
+                                {
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut rem.cfapi_enabled,
+                                                "Explorer Placeholders (0-byte cloud files + right-click Pin/Unpin)",
+                                            )
+                                            .changed()
+                                        {
                                             self.setup_ui.remotes_dirty = true;
                                         }
-                                        if is_cfapi && ui.small_button("Open Root").clicked() {
-                                            open_path_in_shell(&rem.cfapi_sync_root);
+                                        if rem.cfapi_enabled {
+                                            ui.label(RichText::new(&rem.cfapi_sync_root).monospace().size(10.5).color(p.text_muted));
+                                            if is_cfapi && ui.small_button("Open Folder").clicked() {
+                                                open_path_in_shell(&rem.cfapi_sync_root);
+                                            }
                                         }
-                                        ui.add_space(10.0);
-                                    }
-                                    if ui.checkbox(&mut rem.sync_enabled, "Include in Offline Sync").changed() {
+                                    });
+                                }
+
+                                // Row 3: Offline Sync & Folder Mapping
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .checkbox(&mut rem.sync_enabled, "Sync selected folders for offline access")
+                                        .changed()
+                                    {
                                         self.setup_ui.remotes_dirty = true;
                                     }
-                                    if rem.sync_enabled && ui.small_button("Open Offline").clicked() {
-                                        let _ = std::fs::create_dir_all(&rem.offline_root);
-                                        open_path_in_shell(&rem.offline_root);
+                                    if rem.sync_enabled {
+                                        let (badge_lbl, badge_col) = if is_mirror_all {
+                                            (format!("Mirroring all {} folders", mapped_count), p.accent_violet)
+                                        } else if mapped_count == 0 {
+                                            ("0 folders mapped yet".into(), p.accent_amber)
+                                        } else {
+                                            (
+                                                format!(
+                                                    "{} offline folder{} mapped",
+                                                    mapped_count,
+                                                    if mapped_count == 1 { "" } else { "s" }
+                                                ),
+                                                p.accent_cyan,
+                                            )
+                                        };
+                                        pill(ui, &badge_lbl, badge_col, p.is_dark);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Choose Cloud Folders...")
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(p.text_on_accent),
+                                                )
+                                                .fill(p.accent_cyan),
+                                            )
+                                            .clicked()
+                                        {
+                                            req_open_folders = Some(d.name.clone());
+                                        }
+                                        if ui.small_button("Open Local Folder").clicked() {
+                                            let _ = std::fs::create_dir_all(&rem.offline_root);
+                                            open_path_in_shell(&rem.offline_root);
+                                        }
                                     }
                                 });
                             }
@@ -3008,40 +3145,99 @@ impl CloudStreamGui {
                                 }
                             }
 
-                            // Inline Edit Options drawer (always shows CloudStream profile paths + non-secret rclone options)
+                            // Plain-English Inline Edit Drawer (local paths + collapsible Advanced Provider Options)
                             if self.setup_ui.editing_remote.as_deref() == Some(d.name.as_str()) {
+                                let (sync_on, cfapi_on) = prof_idx
+                                    .and_then(|pi| self.setup_ui.remotes_draft.get(pi))
+                                    .map(|r| (r.sync_enabled, r.cfapi_enabled))
+                                    .unwrap_or((true, false));
                                 ui.add_space(6.0);
                                 ui.separator();
+                                ui.add_space(5.0);
+                                ui.label(
+                                    RichText::new("Account Paths & Display Settings")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
                                 ui.add_space(4.0);
-                                ui.label(RichText::new("Edit Account Volume, Folders & Non-Secret Backend Options").size(11.5).color(p.text_muted));
                                 let mut save_edit = false;
                                 let mut close_edit = false;
                                 egui::Grid::new(("edit_rem_grid", d_idx))
-                                    .num_columns(2)
-                                    .spacing([12.0, 4.0])
+                                    .num_columns(3)
+                                    .spacing([12.0, 5.0])
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new("Volume Name").size(11.5).color(p.text_secondary));
-                                        ui.add(egui::TextEdit::singleline(&mut self.setup_ui.edit_profile_vol).desired_width(280.0));
+                                        ui.label(RichText::new("Drive Label").size(11.5).color(p.text_secondary));
+                                        ui.add(egui::TextEdit::singleline(&mut self.setup_ui.edit_profile_vol).desired_width(290.0));
+                                        ui.label(RichText::new("Shown in File Explorer").size(11.0).color(p.text_muted));
                                         ui.end_row();
-                                        ui.label(RichText::new("Offline Sync Folder").size(11.5).color(p.text_secondary));
-                                        ui.add(egui::TextEdit::singleline(&mut self.setup_ui.edit_profile_offline).desired_width(280.0));
-                                        ui.end_row();
-                                        if cfg!(windows) {
-                                            ui.label(RichText::new("CFAPI Sync Root").size(11.5).color(p.text_secondary));
-                                            ui.add(egui::TextEdit::singleline(&mut self.setup_ui.edit_profile_cfapi).desired_width(280.0));
+
+                                        if sync_on {
+                                            ui.label(RichText::new("Local Offline Sync Folder").size(11.5).color(p.text_secondary));
+                                            ui.add(egui::TextEdit::singleline(&mut self.setup_ui.edit_profile_offline).desired_width(290.0));
+                                            if ui.small_button("Open").clicked() {
+                                                let _ = std::fs::create_dir_all(&self.setup_ui.edit_profile_offline);
+                                                open_path_in_shell(&self.setup_ui.edit_profile_offline);
+                                            }
                                             ui.end_row();
                                         }
-                                        for (k, v) in self.setup_ui.edit_kv_draft.iter_mut() {
-                                            ui.label(RichText::new(k).monospace().size(11.5).color(p.text_muted));
-                                            ui.add(egui::TextEdit::singleline(v).desired_width(280.0));
+
+                                        if cfg!(windows) && cfapi_on {
+                                            ui.label(RichText::new("Explorer Placeholders Folder").size(11.5).color(p.text_secondary));
+                                            ui.add(egui::TextEdit::singleline(&mut self.setup_ui.edit_profile_cfapi).desired_width(290.0));
+                                            if ui.small_button("Open").clicked() {
+                                                open_path_in_shell(&self.setup_ui.edit_profile_cfapi);
+                                            }
                                             ui.end_row();
                                         }
                                     });
-                                ui.add_space(4.0);
+
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Choose which cloud folders stay synced offline:").size(11.5).color(p.text_muted));
+                                    if ui.small_button("Choose Cloud Folders...").clicked() {
+                                        req_open_folders = Some(d.name.clone());
+                                    }
+                                });
+
+                                if !self.setup_ui.edit_kv_draft.is_empty() {
+                                    ui.add_space(5.0);
+                                    let adv_lbl = if self.setup_ui.edit_show_advanced {
+                                        "▼ Hide Advanced Provider Options (Client ID, Shared Drive, etc.)"
+                                    } else {
+                                        "▶ Advanced Provider Options (Client ID, Shared Drive, etc.)"
+                                    };
+                                    if ui.small_button(adv_lbl).clicked() {
+                                        self.setup_ui.edit_show_advanced = !self.setup_ui.edit_show_advanced;
+                                    }
+                                    if self.setup_ui.edit_show_advanced {
+                                        ui.add_space(4.0);
+                                        egui::Grid::new(("edit_rem_adv_grid", d_idx))
+                                            .num_columns(3)
+                                            .spacing([12.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for (k, v) in self.setup_ui.edit_kv_draft.iter_mut() {
+                                                    let (friendly, hint) = setup::friendly_rclone_option_label(k);
+                                                    let label_txt = if friendly.is_empty() {
+                                                        k.clone()
+                                                    } else {
+                                                        friendly.to_string()
+                                                    };
+                                                    ui.label(RichText::new(label_txt).size(11.5).color(p.text_secondary))
+                                                        .on_hover_text(format!("rclone key: {}", k));
+                                                    ui.add(egui::TextEdit::singleline(v).desired_width(290.0));
+                                                    ui.label(RichText::new(hint).size(10.5).color(p.text_muted));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    }
+                                }
+
+                                ui.add_space(6.0);
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
-                                            egui::Button::new(RichText::new("Save Options").size(11.5).strong().color(p.text_on_accent))
+                                            egui::Button::new(RichText::new("Save Account Settings").size(11.5).strong().color(p.text_on_accent))
                                                 .fill(p.accent_cyan),
                                         )
                                         .clicked()
@@ -3054,6 +3250,7 @@ impl CloudStreamGui {
                                 });
                                 if close_edit {
                                     self.setup_ui.editing_remote = None;
+                                    self.setup_ui.edit_show_advanced = false;
                                 } else if save_edit {
                                     let bin = rclone_bin.clone();
                                     let conf = rclone_conf.clone();
@@ -3061,7 +3258,7 @@ impl CloudStreamGui {
                                     let kvs = self.setup_ui.edit_kv_draft.clone();
                                     let (tx, rx) = channel();
                                     self.setup_ui.bg_rx = Some(rx);
-                                    self.setup_ui.bg_busy_label = Some(format!("Saving '{}' options...", name));
+                                    self.setup_ui.bg_busy_label = Some(format!("Saving '{}' settings...", name));
                                     std::thread::spawn(move || {
                                         let res = setup::update_remote_options(&bin, &conf, &name, &kvs)
                                             .map_err(|e| e.to_string());
@@ -3076,6 +3273,9 @@ impl CloudStreamGui {
         });
 
         // Handle deferred account actions
+        if let Some(name) = req_open_folders {
+            self.open_folder_picker_for_remote(&name);
+        }
         if req_save_remotes {
             self.setup_ui.remotes_dirty = false;
             let draft = self.setup_ui.remotes_draft.clone();
@@ -3656,6 +3856,69 @@ impl CloudStreamGui {
                         self.setup_ui.show_custom_oauth = false;
                     }
                 }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // STEP 4: Multi-Account Folder Mapping Strategy (also configurable in Smart Sync & Folders)
+        let mapping_mode = self.snap.config.bisync.mapping_mode;
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                pill(ui, "Step 4", p.accent_amber, p.is_dark);
+                ui.label(RichText::new("Offline Folder Mapping Strategy").size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Manage Offline Folders →").clicked() {
+                        self.tab = Tab::SmartSync;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if filter_chip_button(
+                    ui,
+                    "Separate Folders per Account",
+                    mapping_mode == FolderMappingMode::PerRemote,
+                    p.accent_emerald,
+                    p,
+                )
+                .clicked()
+                    && mapping_mode != FolderMappingMode::PerRemote
+                {
+                    self.dispatch(UiAction::SetFolderMappingMode(FolderMappingMode::PerRemote), true);
+                }
+                if filter_chip_button(
+                    ui,
+                    "Mirror Same Folders Across All Accounts",
+                    mapping_mode == FolderMappingMode::MirrorAll,
+                    p.accent_violet,
+                    p,
+                )
+                .clicked()
+                    && mapping_mode != FolderMappingMode::MirrorAll
+                {
+                    self.dispatch(UiAction::SetFolderMappingMode(FolderMappingMode::MirrorAll), true);
+                }
+            });
+            ui.add_space(4.0);
+            let strat_desc = match mapping_mode {
+                FolderMappingMode::PerRemote => "Each account syncs its own chosen offline folders independently (or assign specific folders to 'All Remotes').",
+                FolderMappingMode::MirrorAll => "Every offline folder in Smart Sync is mirrored identically across all accounts with Offline Sync enabled.",
+            };
+            ui.label(RichText::new(strat_desc).size(11.5).color(p.text_muted));
+            if !self.setup_ui.remotes_draft.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for r in &self.setup_ui.remotes_draft {
+                        let cnt = self.snap.config.count_offline_folders_for_remote(&r.name);
+                        let lbl = if !r.sync_enabled {
+                            format!("{}: Offline Sync off", r.name)
+                        } else {
+                            format!("{}: {} folder{}", r.name, cnt, if cnt == 1 { "" } else { "s" })
+                        };
+                        pill(ui, &lbl, if cnt > 0 { p.accent_cyan } else { p.text_muted }, p.is_dark);
+                    }
+                });
             }
         });
     }
@@ -4272,13 +4535,37 @@ impl CloudStreamGui {
                     if !self.browse_subpath.is_empty()
                         && ui
                             .add(
-                                egui::Button::new(RichText::new("Use This Folder").size(11.5).strong().color(p.text_on_accent))
-                                    .fill(p.accent_emerald),
+                                egui::Button::new(
+                                    RichText::new("+ Sync This Folder Offline")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_on_accent),
+                                )
+                                .fill(p.accent_emerald),
                             )
                             .clicked()
                     {
-                        self.new_folder_input = self.browse_subpath.clone();
-                        self.browse_open = false;
+                        let clean = self.browse_subpath.trim().replace('\\', "/").trim_matches('/').to_string();
+                        if !clean.is_empty() {
+                            let target = Some(self.new_folder_remote.clone());
+                            let smart_pin = if mode == SyncMode::Smart {
+                                self.new_folder_smart_pin.clone()
+                            } else {
+                                None
+                            };
+                            let tier_idx = self.new_folder_tier;
+                            self.new_folder_input.clear();
+                            self.browse_open = false;
+                            self.dispatch(
+                                UiAction::AddFolder {
+                                    folder: clean,
+                                    tier_idx,
+                                    remote_target: target,
+                                    smart_pin,
+                                },
+                                true,
+                            );
+                        }
                     }
                     if ui.small_button("Close").clicked() {
                         self.browse_open = false;
@@ -4453,7 +4740,9 @@ impl CloudStreamGui {
                     }
                     if self.remote_filter != "all" {
                         let assigned = cfg_snap.assigned_remote_for(folder);
-                        if !assigned.eq_ignore_ascii_case(&self.remote_filter) {
+                        let matches_mirror = cfg_snap.bisync.mapping_mode == FolderMappingMode::MirrorAll
+                            || assigned == "*";
+                        if !matches_mirror && !assigned.eq_ignore_ascii_case(&self.remote_filter) {
                             return false;
                         }
                     }
