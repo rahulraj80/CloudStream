@@ -68,8 +68,8 @@ This guide is designed to be **the only guide you need** — from downloading a 
 ## Zero-Preinstall First-Time Setup (`Setup & Accounts`)
 
 ### Download & Launch
-- **Windows (10/11, x64):** Download `cloudstream-v0.6.1-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
-- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.1-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
+- **Windows (10/11, x64):** Download `cloudstream-v0.6.3-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
+- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.3-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
 - **macOS (`arm64` / `x86_64`):** Install via `cargo install --git https://github.com/rahulraj80/CloudStream` and run `cloudstream`.
 
 On a brand-new install, CloudStream opens cleanly to **`Setup & Accounts`** (no fake pre-filled remotes or missing folders):
@@ -81,15 +81,22 @@ On a brand-new install, CloudStream opens cleanly to **`Setup & Accounts`** (no 
      - **Linux (`FUSE3`):** Installs `fuse3` via `pkexec` (`apt-get`, `dnf`, `zypper`, `pacman`, or `apk`).
      - **macOS:** Built-in `rclone nfsmount` works out of the box with zero installs.
    - **SSD Sensor Helper (Windows, Optional):** Click **`Enable Helper (1-Click)`** and approve the UAC prompt to enable live NVMe/SATA temperatures and automatic thermal protection (uses built-in `schtasks.exe` — zero PowerShell scripts). *(Linux reads `/sys/class/hwmon` natively without root.)*
+   - **Version-Checked Updates Everywhere:** Clicking **Update rclone**, **Update WinFsp / FUSE3**, or **Update Helper** checks the installed version against the latest upstream release first and **never downloads or reinstalls the same version** without your explicit confirmation.
 2. **Step 2 — Connected Cloud Accounts & Streaming:**
-   - Enable/disable each account's **Virtual Drive** (with automatic collision prevention so two accounts can never pick the same drive letter), **Explorer Placeholders (Pin/Unpin)**, and **Include in Offline Sync**.
-   - Click **`Test & Quota`** to verify login, **`Reconnect`** (OAuth browser) or **`Update Login`** (direct credentials), **`Edit`** (Volume Name, Offline/CFAPI paths, and non-secret backend options), **`Set Primary`**, or 2-click **`Remove`**.
-   - Click **`Save & Reload Drives *`** when you make changes — drives mount/unmount live with no restart.
+   - Newly authenticated accounts auto-activate with smart provider-aware drive letters (`G:` for Google Drive, `O:` for OneDrive, `M:` for MEGA, etc.) and clean local folders (`CloudStream_Offline_<account>`). Unauthenticated stubs are ignored.
+   - Each account card separates streaming and offline sync into 3 clear rows:
+     1. **Stream full cloud as virtual drive:** Pick a drive letter (collision-safe), check live **`Mounted`** status, and click **`Open <Drive>`**.
+     2. **Explorer Placeholders (Windows, optional):** 0-byte cloud placeholders with right-click **Pin / Unpin**.
+     3. **Sync selected folders for offline access:** Shows your mapped folder count, **`Choose Cloud Folders...`** (jumps straight to **Smart Sync & Folders** with the cloud browser open for that account), and **`Open Local Folder`**.
+   - Click **`Test & Quota`** to verify login, **`Reconnect`** (OAuth browser) or **`Update Login`** (direct credentials), **`Edit`** (plain-English **Drive Label**, relevant local folder paths, and a collapsed **`▶ Advanced Provider Options`** drawer for `client_id` / Shared Drive / backend keys), **`Set Primary`**, or 2-click **`Remove`** (immediately drops the account, unmounts its drive, unregisters any CFAPI root, and prunes its exclusive folder mappings).
+   - Click **`Save & Reload Drives *`** when you change toggles or drive letters — drives mount/unmount live with no restart.
 3. **Step 3 — Add a Cloud Account (Direct Login OR Browser Sign-In):**
    - Pick any popular provider tile (or click **`All 70+ Providers...`**).
-   - **OAuth Providers** (OneDrive, Google Drive, Dropbox, Box, pCloud) launch browser sign-in with plain-English prompts and an optional collapsible **Client ID / Secret** section.
+   - **OAuth Providers** (OneDrive, Google Drive, Dropbox, Box, pCloud) launch browser sign-in with plain-English prompts and an optional collapsible **Client ID / Secret** section. Leaving your browser open after `"Success!"` never blocks setup.
    - **Direct Login Providers** (MEGA, Nextcloud/WebDAV, S3/R2, Backblaze B2, SFTP, SMB, FTP) show inline login fields with a **Show passwords** toggle, required-field validation, and `Enter`-to-submit.
    - Click **`Need Help? Step-by-Step Guide`** inside Step 3 anytime to expand the built-in checklist, direct console links, and 1-click copy buttons right next to the form.
+4. **Step 4 — Offline Folder Mapping Strategy:**
+   - Choose **`Separate Folders per Account`** (each account syncs its own chosen folders independently) or **`Mirror Same Folders Across All Accounts`** (identical folders mirrored across every sync-enabled account), with live per-account folder counts and a shortcut to **`Manage Offline Folders →`**.
 
 ---
 
@@ -303,7 +310,7 @@ Use the **Dark | Light | System** toggle at the **bottom-left of the sidebar** t
 
 ![CloudStream Setup and Cloud Accounts](screenshots/setup_accounts.png)
 
-Complete 3-step onboarding: **1-Click Prerequisites**, **Connected Accounts & Per-Account Streaming** (with `Test & Quota`, `Reconnect` / `Update Login`, `Edit`, `Open Offline`, and collision-safe drive pickers), and **Add a Cloud Account** (with inline Direct Login forms, optional Custom OAuth Client ID, and expandable built-in Beginner Guides).
+Complete 4-step onboarding: **1-Click Version-Checked Prerequisites**, **Connected Accounts with 3-Row Streaming & Folder Mapping** (`Choose Cloud Folders...`, plain-English `Edit` drawer, instant `Remove`), **Add a Cloud Account** (inline Direct Login forms, optional Custom OAuth Client ID, expandable Beginner Guides), and **Offline Folder Mapping Strategy**.
 
 ### 3. Temp & Throughput Graph
 
@@ -339,7 +346,7 @@ Switch directly between **`Live Activity`**, **`Mount Logs`**, **`Bisync Log`**,
 
 ![CloudStream About and Links](screenshots/about.png)
 
-Version, `Apache-2.0` license, direct browser links to GitHub/Docs/Releases/Issues, and privacy-safe **Copy Diagnostics**.
+Version, `Apache-2.0` license, **`Check for Updates`** button (compares your installed version against the latest GitHub release before offering any download), direct browser links to GitHub/Docs/Releases/Issues, and privacy-safe **Copy Diagnostics**.
 
 ---
 
