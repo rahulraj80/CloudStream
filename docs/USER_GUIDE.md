@@ -2,33 +2,55 @@
 
 Welcome to **CloudStream** — a lightweight, cross-platform native Rust cloud streaming, adaptive offline sync, and SSD thermal protection suite for **Windows, Linux, and macOS** powered by unmodified [`rclone`](https://rclone.org).
 
-This guide walks you through setup, the three cloud access folders, `rclone rcd`, sync tiers and schedules, every tab in the desktop GUI (in both Dark and Light themes), the System Tray menu, and CLI commands.
+This guide is designed to be **the only guide you need** — from downloading a single executable with zero pre-installs, to connecting Google Drive, OneDrive, MEGA, Dropbox, Nextcloud/WebDAV, S3/R2/B2, or a home NAS with step-by-step instructions and direct console links.
 
 ---
 
 ## Table of Contents
 
-1. [What to Expect](#what-to-expect)
-2. [Understanding the Three Folders & `rclone rcd`](#understanding-the-three-folders--rclone-rcd)
+1. [Quick Decision Guide: What Do I Actually Need?](#quick-decision-guide-what-do-i-actually-need)
+2. [What to Expect](#what-to-expect)
+3. [Zero-Preinstall First-Time Setup (`Setup & Accounts`)](#zero-preinstall-first-time-setup-setup--accounts)
+4. [Step-by-Step Provider Setup Guides](#step-by-step-provider-setup-guides)
+   - [Google Drive (Quick Sign-In & 3-Minute Personal Client ID)](#google-drive-quick-sign-in--3-minute-personal-client-id)
+   - [Microsoft OneDrive & SharePoint](#microsoft-onedrive--sharepoint)
+   - [MEGA (Email + Password / 2FA)](#mega-email--password--2fa)
+   - [Dropbox, Box & pCloud](#dropbox-box--pcloud)
+   - [Nextcloud, ownCloud & WebDAV](#nextcloud-owncloud--webdav)
+   - [Cloudflare R2, AWS S3, Backblaze B2 & MinIO](#cloudflare-r2-aws-s3-backblaze-b2--minio)
+   - [Home NAS & VPS via SFTP (SSH) & SMB](#home-nas--vps-via-sftp-ssh--smb)
+5. [Understanding the Three Folders & `rclone rcd`](#understanding-the-three-folders--rclone-rcd)
    - [1. WinFsp Virtual Drive & Cache Cap (`O:\`)](#1-winfsp-virtual-drive--cache-cap-o)
    - [2. CFAPI Sync Root (`C:\Users\<you>\CloudStream`)](#2-cfapi-sync-root-cusersyoucloudstream)
    - [3. Offline Sync Folder (`C:\Users\<you>\CloudStream_Offline`)](#3-offline-sync-folder-cusersyoucloudstream_offline)
    - [4. What is `rclone rcd`?](#4-what-is-rclone-rcd)
-3. [Sync Tiers Explained: Why Multiple Tiers Exist & How to Customize Schedules](#sync-tiers-explained-why-multiple-tiers-exist--how-to-customize-schedules)
-4. [Zero-Preinstall First-Time Setup (`Setup & Accounts`)](#zero-preinstall-first-time-setup-setup--accounts)
-5. [GUI Walkthrough (8 Tabs + Dark / Light / System Theme)](#gui-walkthrough-8-tabs--dark--light--system-theme)
+6. [Sync Tiers Explained: Why Multiple Tiers Exist & How to Customize Schedules](#sync-tiers-explained-why-multiple-tiers-exist--how-to-customize-schedules)
+7. [GUI Walkthrough (8 Tabs + Dark / Light / System Theme)](#gui-walkthrough-8-tabs--dark--light--system-theme)
    - [Overview (Dashboard)](#1-overview-dashboard)
    - [Setup & Accounts (Zero-Preinstall + Multi-Cloud)](#2-setup--accounts-zero-preinstall--multi-cloud)
    - [Temp & Throughput Graph](#3-temp--throughput-graph)
    - [Smart Sync & Folders](#4-smart-sync--folders)
    - [Speed & Thermal Guard](#5-speed--thermal-guard)
-   - [Settings (GUI-First)](#6-settings-gui-first)
-   - [Logs](#7-logs)
+   - [Settings (GUI-First, Live Hot-Reload)](#6-settings-gui-first-live-hot-reload)
+   - [Logs (Built-In Viewer)](#7-logs-built-in-viewer)
    - [About & Links](#8-about--links)
-6. [System Tray Quick Controls](#system-tray-quick-controls)
-7. [Optional: Live SSD Temperature Helper](#optional-live-ssd-temperature-helper)
-8. [CLI Reference](#cli-reference)
-9. [Troubleshooting](#troubleshooting)
+8. [System Tray Quick Controls](#system-tray-quick-controls)
+9. [Optional: Live SSD Temperature Helper](#optional-live-ssd-temperature-helper)
+10. [CLI Reference](#cli-reference)
+11. [Troubleshooting](#troubleshooting)
+
+---
+
+## Quick Decision Guide: What Do I Actually Need?
+
+| If you want to... | Use this feature | Setup time |
+| :--- | :--- | :---: |
+| **Browse your entire cloud without filling your SSD** | **WinFsp / FUSE Virtual Drive (`O:\`)** | 1 click |
+| **Keep specific folders working offline on flights / travel** | **Smart Sync & Folders (`CloudStream_Offline`)** | 1 minute |
+| **Right-click individual files in Windows Explorer to Pin / Unpin** | **CFAPI Sync Root (`C:\Users\<you>\CloudStream`)** *(optional)* | 1 checkbox |
+| **Connect Google Drive without future rate-limit errors** | **Personal Google `Client ID` guide below** | ~3 minutes |
+| **Connect MEGA, Nextcloud, S3, R2, B2, or a home NAS** | **Direct Login form inside Step 3** | ~1 minute |
+| **Stop a warm laptop SSD from overheating during sync** | **1-Click SSD Sensor Helper + Balanced Thermal Guard** | 1 click |
 
 ---
 
@@ -36,9 +58,177 @@ This guide walks you through setup, the three cloud access folders, `rclone rcd`
 
 - **Tiny Footprint:** ~16–21 MB daemon RAM and **0.0% idle CPU / 0% idle GPU** when minimized in the System Tray; **0 idle disk scanning**.
 - **On-Demand Streaming:** Browse hundreds of gigabytes of cloud files without downloading them locally. Files stream on demand when opened and upload automatically after saving.
-- **GUI-First Configuration:** Change mount settings, VFS cache caps, tier schedules, folder pins, and Dark / Light / System themes directly in the app — raw TOML editing is strictly optional.
-- **No Lock-In:** Your cloud credentials stay inside official `rclone.conf`. CloudStream never modifies `rclone` and works with OneDrive, Google Drive, Dropbox, SharePoint, S3, WebDAV, and 70+ remotes.
-- **SSD Protection:** Runs at full chosen speed while your SSD is cool, and automatically steps down or pauses background sync *only* when your SSD controller or NAND approaches warm/hot thresholds.
+- **No Pre-Installs Required:** Download one executable; CloudStream installs `rclone`, `WinFsp`/`FUSE3`, and the optional Windows SSD Sensor Helper directly from official sources — no `winget`, Homebrew, or terminal commands required.
+- **GUI-First & Live Hot-Reload:** Change drive letters, VFS cache caps, tier schedules, folder assignments, cloud logins, and Dark / Light / System themes directly in the app. Changes reload live with zero manual restarts.
+- **Zero Lock-In:** Credentials live solely in standard `rclone.conf` (passwords obscured via `rclone --obscure`). CloudStream never modifies `rclone` and works with 70+ cloud providers.
+- **Honest Status & Error Recovery:** CloudStream verifies authentication *before* mounting a virtual drive, rolls back cancelled/failed account stubs automatically, uses Win32 `GetLogicalDrives()` so dead mounts can never freeze the UI, and surfaces real engine errors in-app.
+
+---
+
+## Zero-Preinstall First-Time Setup (`Setup & Accounts`)
+
+### Download & Launch
+- **Windows (10/11, x64):** Download `cloudstream-v0.6.1-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
+- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.1-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
+- **macOS (`arm64` / `x86_64`):** Install via `cargo install --git https://github.com/rahulraj80/CloudStream` and run `cloudstream`.
+
+On a brand-new install, CloudStream opens cleanly to **`Setup & Accounts`** (no fake pre-filled remotes or missing folders):
+
+1. **Step 1 — Prerequisites (1-Click Install):**
+   - **`rclone` Cloud Engine (Required):** Direct HTTPS download from `downloads.rclone.org` with SHA-256 checksum verification and pure-Rust in-memory extraction (**no admin rights required**). Already have `rclone`? Click **Auto-Detect**.
+   - **Virtual Drive Driver (Optional):**
+     - **Windows (`WinFsp`):** Downloads the official signed WinFsp MSI directly from GitHub Releases and runs built-in `msiexec.exe /passive` (**no `winget` needed**).
+     - **Linux (`FUSE3`):** Installs `fuse3` via `pkexec` (`apt-get`, `dnf`, `zypper`, `pacman`, or `apk`).
+     - **macOS:** Built-in `rclone nfsmount` works out of the box with zero installs.
+   - **SSD Sensor Helper (Windows, Optional):** Click **`Enable Helper (1-Click)`** and approve the UAC prompt to enable live NVMe/SATA temperatures and automatic thermal protection (uses built-in `schtasks.exe` — zero PowerShell scripts). *(Linux reads `/sys/class/hwmon` natively without root.)*
+2. **Step 2 — Connected Cloud Accounts & Streaming:**
+   - Enable/disable each account's **Virtual Drive** (with automatic collision prevention so two accounts can never pick the same drive letter), **Explorer Placeholders (Pin/Unpin)**, and **Include in Offline Sync**.
+   - Click **`Test & Quota`** to verify login, **`Reconnect`** (OAuth browser) or **`Update Login`** (direct credentials), **`Edit`** (Volume Name, Offline/CFAPI paths, and non-secret backend options), **`Set Primary`**, or 2-click **`Remove`**.
+   - Click **`Save & Reload Drives *`** when you make changes — drives mount/unmount live with no restart.
+3. **Step 3 — Add a Cloud Account (Direct Login OR Browser Sign-In):**
+   - Pick any popular provider tile (or click **`All 70+ Providers...`**).
+   - **OAuth Providers** (OneDrive, Google Drive, Dropbox, Box, pCloud) launch browser sign-in with plain-English prompts and an optional collapsible **Client ID / Secret** section.
+   - **Direct Login Providers** (MEGA, Nextcloud/WebDAV, S3/R2, Backblaze B2, SFTP, SMB, FTP) show inline login fields with a **Show passwords** toggle, required-field validation, and `Enter`-to-submit.
+   - Click **`Need Help? Step-by-Step Guide`** inside Step 3 anytime to expand the built-in checklist, direct console links, and 1-click copy buttons right next to the form.
+
+---
+
+## Step-by-Step Provider Setup Guides
+
+Every section below gives exact, tested steps and **direct links** to the exact console page — no hunting through huge CLI manuals.
+
+### Google Drive (Quick Sign-In & 3-Minute Personal Client ID)
+
+> **Important (2026–2027):** Google is retiring `rclone`'s shared default Client ID, which causes rate-limiting and errors. Creating your own free personal Client ID takes ~3 minutes and gives you dedicated quota (`10` transactions/sec) that never gets shared with other users.
+
+1. **Create a Google Cloud Project**
+   - Open **[Create Project](https://console.cloud.google.com/projectcreate)**.
+   - Name it **`CloudStream`** (or anything you like) and click **Create**.
+2. **Enable the Google Drive API**
+   - Open **[Google Drive API Library](https://console.cloud.google.com/apis/library/drive.googleapis.com)**.
+   - Confirm **`CloudStream`** is selected in the project dropdown at the top, then click **Enable**.
+3. **Configure the OAuth Consent Screen**
+   - Open **[Google Auth Platform](https://console.cloud.google.com/auth/overview)** and click **Get started**.
+   - **App name:** `CloudStream`
+   - **User support email:** your Gmail address
+   - **Audience:** choose **External** *(Google Workspace users who only access their own org can choose **Internal** and skip Step 5)*
+   - **Contact information:** your Gmail address → agree to terms → click **Create**.
+4. **Add the 3 Required Scopes**
+   - In the left menu, click **Data Access** → **Add or remove scopes**.
+   - Scroll down to **Manually add scopes**, paste this exact line (or click **Copy Google Drive Scopes** inside CloudStream Step 3):
+     ```text
+     https://www.googleapis.com/auth/docs,https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/drive.metadata.readonly
+     ```
+   - Click **Add to table** → **Update** → **Save** (at the bottom of the page).
+5. **Add Yourself & Publish App *(prevents 7-day token expiry!)***
+   - In the left menu, click **Audience**.
+   - Under **Test users**, click **+ Add users**, enter your Gmail address, and click **Save**.
+   - Click **PUBLISH APP** and confirm.
+     - *Tip:* If **PUBLISH APP** is greyed out, open **Branding** in the left menu and fill in **Application home page** and **Application privacy policy link** (a free GitHub repo/Pages URL works fine for a personal single-user app), add its domain under **Authorized domains**, click **Save**, then return to **Audience** and click **PUBLISH APP**.
+6. **Create the OAuth Desktop Client**
+   - Open **[Create OAuth Client](https://console.cloud.google.com/auth/clients/create)**.
+   - **Application type:** choose **`Desktop app`**.
+   - Click **Create**. Copy the **Client ID** and **Client Secret** shown in the popup.
+7. **Connect Inside CloudStream**
+   - In **Setup & Accounts → Step 3**, select **Google Drive**.
+   - Check **`Use My Own Client ID & Secret (Recommended for Google Drive)`**, paste both values, and click **Sign In & Connect Google Drive**.
+   - Click **Yes** when asked *"Sign in using this computer's web browser?"*.
+   - When Google displays *"Google hasn't verified this app"*, click **Advanced → Go to CloudStream (unsafe)** — this is your own private app running only on your PC.
+   - Return to CloudStream — it verifies authentication automatically before mounting your virtual drive!
+
+---
+
+### Microsoft OneDrive & SharePoint
+
+**Quick Setup (Recommended for most users):**
+1. In **Setup & Accounts → Step 3**, click **Microsoft OneDrive** and click **Sign In & Connect Microsoft OneDrive**.
+2. Choose **Yes** to sign in using your web browser and complete Microsoft login.
+3. Choose your drive type (**OneDrive Personal / Business** or **SharePoint**), confirm the detected Drive ID, and CloudStream verifies login and mounts automatically.
+
+**Optional: Custom Azure App ID *(only if you experience throttling)*:**
+1. Open **[Azure App Registrations](https://portal.azure.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/RegisteredApps)** and click **New registration**.
+2. Enter a name (e.g., `CloudStream`).
+3. Choose **Accounts in any organizational directory and personal Microsoft accounts**.
+4. Under **Redirect URI**, select **Web** and enter:
+   ```text
+   http://localhost:53682/
+   ```
+   *(Click **Copy Redirect URI** inside CloudStream Step 3 to copy this cleanly.)*
+5. Click **Register**, then copy **Application (client) ID**.
+6. Open **Certificates & secrets → New client secret** (24 months), and copy the secret **Value** *(not the Secret ID — shown only once)*.
+7. Open **API permissions → Add a permission → Microsoft Graph → Delegated permissions**, and add:
+   - `Files.Read`, `Files.ReadWrite`, `Files.Read.All`, `Files.ReadWrite.All`, `offline_access`, `User.Read`, `Sites.Read.All`
+8. Paste the Application ID and secret Value into CloudStream's **Optional: Use My Own Client ID / App Key** drawer and click **Sign In & Connect**.
+
+---
+
+### MEGA (Email + Password / 2FA)
+
+MEGA does **not** use browser OAuth — it uses direct email and password login right inside CloudStream:
+
+1. **Brand-new MEGA account?** First log in once at **[MEGA Web Login](https://mega.nz/login)** in a browser so MEGA initializes your account's encryption keys.
+2. In **Setup & Accounts → Step 3**, click **MEGA**.
+3. Enter:
+   - **MEGA Email \*** (your exact MEGA account email)
+   - **MEGA Password \*** (click **Show passwords** if you want to verify typing)
+   - **2FA Code (optional)** — enter only if two-factor authentication is enabled on your MEGA account
+4. Click **Connect MEGA**. CloudStream obscures your password inside `rclone.conf`, tests login immediately, and only mounts your drive once verified.
+5. Need to change your password or 2FA later? Click **`Update Login`** on the MEGA card in Step 2!
+
+> **Troubleshooting MEGA:**
+> - If login fails with `Object not found`, double-check that you can log in at [mega.nz/login](https://mega.nz/login).
+> - Some older accounts with unusual special characters in passwords have reported issues in `rclone`'s MEGA library; if verified credentials fail, testing with an alphanumeric password resolves it.
+
+---
+
+### Dropbox, Box & pCloud
+
+All three work immediately with **1-click browser sign-in** — leave Client ID & Secret blank and click **Sign In & Connect**.
+
+**Optional: Custom Dropbox App Key *(for dedicated API limits)*:**
+1. Open **[Dropbox App Console](https://www.dropbox.com/developers/apps)** → **Create app**.
+2. Choose **Scoped access** → **Full Dropbox** → give your app a unique name → **Create app**.
+3. Open the **Permissions** tab, check `account_info.read`, `files.metadata.write`, `files.content.write`, `files.content.read`, and `sharing.write`, then click **Submit**.
+4. Open the **Settings** tab, add Redirect URI **`http://localhost:53682/`**, click **Add**, and paste **App key** (Client ID) and **App secret** (Client Secret) into CloudStream.
+
+---
+
+### Nextcloud, ownCloud & WebDAV
+
+1. **Find your exact WebDAV URL:**
+   - **Nextcloud / ownCloud:** Log into the web interface, open **Files → Settings** (bottom-left cog), and copy the **WebDAV URL**. It normally looks like:
+     ```text
+     https://cloud.example.com/remote.php/dav/files/USERNAME/
+     ```
+   - *(Synology, Fastmail, and generic WebDAV servers show their WebDAV URL in their Files/Storage settings.)*
+2. **Use an App Password if 2FA or SSO is active:**
+   - In Nextcloud/ownCloud, go to **Settings → Security → Devices & sessions**, create a new **App password** named `CloudStream`, and use that instead of your main account password.
+3. In **Setup & Accounts → Step 3**, select **Nextcloud / WebDAV**, pick your **Server Type**, paste URL/Username/Password, and click **Connect**.
+
+---
+
+### Cloudflare R2, AWS S3, Backblaze B2 & MinIO
+
+- **Cloudflare R2 (via `S3 / R2 / B2` tile):**
+  1. Open **[Cloudflare Dashboard](https://dash.cloudflare.com/)** → **R2** → **Manage R2 API Tokens** → **Create API Token** (*Object Read & Write*).
+  2. In CloudStream, set **S3 Provider** to `Cloudflare`, **Region** to `auto`, and **Endpoint URL** to:
+     ```text
+     https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+     ```
+  3. Paste **Access Key ID** and **Secret Access Key**, then click **Connect**.
+- **Amazon AWS S3:**
+  1. Open **[AWS IAM](https://console.aws.amazon.com/iam/)** → **Users** → **Security credentials** → **Create access key**.
+  2. Set **S3 Provider** to `AWS`, **Region** to your bucket region (e.g. `us-east-1`), leave **Endpoint URL** blank, and paste your Access Key ID & Secret Access Key.
+- **Backblaze B2 (Native B2 API via `All 70+ Providers` → `b2`):**
+  1. Open **[Backblaze App Keys](https://secure.backblaze.com/app_keys.htm)** → **Add a New Application Key** *(recommended over Master Key)*.
+  2. Copy **`keyID`** into Account ID / App Key ID and **`applicationKey`** into Application Key immediately (shown once).
+
+---
+
+### Home NAS & VPS via SFTP (SSH) & SMB
+
+- **SFTP / SSH:** Enter **SSH Host / IP** (e.g. `192.168.1.50` or `vps.example.com`), **Port** (default `22`), **SSH Username**, and either **SSH Password** *or* leave Password blank and provide **Private Key Path** (e.g. `C:\Users\you\.ssh\id_ed25519`).
+- **SMB / Windows Share / NAS:** Select **`All 70+ Providers...` → `smb`**, enter **SMB Server / NAS IP**, **Username**, **Password**, **Port** (`445`), and **Domain / Workgroup** (`WORKGROUP`).
 
 ---
 
@@ -54,104 +244,50 @@ CloudStream separates **on-demand browsing**, **native Windows placeholders**, a
 
 ### 1. WinFsp Virtual Drive & Cache Cap (`O:\`)
 
-- **What it is:** A lightweight virtual drive mounted to your full cloud remote. Every folder and file in your cloud appears immediately under `O:\` without taking up disk space. On Windows, CloudStream mounts it with `--network-mode` so Windows Search Indexer and Microsoft Defender never crawl your cold cloud archives in the background.
-- **What is the VFS Cache Cap (`vfs_cache_max_size`, default `1G`)?**
-  - When you open or edit a file on `O:\`, `rclone`'s Virtual File System (VFS) temporarily caches just the file or byte-range chunks you are actively using on your local SSD (under `%LOCALAPPDATA%\rclone\vfs` on Windows or `~/.cache/rclone` on Linux/macOS).
-  - After you save and close a file, `rclone` uploads your edit in the background (~5 seconds later). Once cached files age past **Cache Eviction Age** (`vfs_cache_max_age`, default `1h`) or total cache size reaches the **Cache Cap**, old cached entries are automatically evicted to keep your SSD clean.
-- **How to change it:**
-  - Open **Settings → General & Virtual Cloud Drive → VFS Cache Cap** (pick a one-click preset like `512M`, `1G`, `2G`, `5G`, `10G` or type any custom size such as `20G`) and click **Save Settings**, then restart CloudStream from the tray.
-  - *(Secondary fallback: edit `vfs_cache_max_size` / `vfs_cache_max_age` under `[winfsp]` in `cloudstream.toml`.)*
-- **When to change it — and why:**
-  - **Keep it small (`512M`–`1G`, default):** Ideal for thin laptops, smaller SSDs, or everyday Office/PDF/code work. It prevents `rclone` from filling your drive or creating large background write bursts that heat up an NVMe controller.
-  - **Increase it (`5G`–`20G`):** Recommended if you regularly open or edit **large single files** on `O:\` (videos, large ZIPs, CAD/Photoshop files, Outlook `.pst` archives, multi-GB datasets) or reopen the same large files repeatedly and want instant local hits without re-downloading.
-  - **Rule of thumb:** Set the VFS Cache Cap slightly **larger than the biggest single file** you expect to open or edit on `O:\`, because `rclone` keeps a file in cache while an application holds it open.
+- **What it is:** A lightweight virtual drive mounted to your full cloud remote. On Windows, `--network-mode` stops Windows Search Indexer and Defender from crawling cold archives in the background.
+- **VFS Cache Cap (`vfs_cache_max_size`, default `1G`):** Temporarily caches active files/chunks on your SSD while open and evicts them after **Cache Eviction Age** (`vfs_cache_max_age`, default `1h`) or when total cache hits the cap.
+- **When to change it:** Keep **`512M`–`1G`** on warm laptops and everyday Office/PDF work. Raise to **`5G`–`20G`** if you edit large videos, ZIPs, CAD files, or multi-GB datasets — rule of thumb: set it slightly **larger than the biggest single file** you edit on `O:\`.
+- **How to change it:** Open **Settings → General & Virtual Cloud Drive → VFS Cache Cap** and click **Save Settings** — changes **hot-reload live** without restarting.
 
 ### 2. CFAPI Sync Root (`C:\Users\<you>\CloudStream`)
 
-- **What it is & why it exists:** On Windows 10/11, CloudStream can register a native **Windows Cloud Files API (`CldFlt`)** Sync Root — the exact same kernel placeholder API used by OneDrive's "Files On-Demand" — so File Explorer displays `0`-byte cloud placeholder files with cloud/checkmark status icons and per-file **Pin** (*Always keep on this device*) / **Unpin** (*Free up space*) support, without OneDrive's 2 GB background indexer.
-- **Do you need to do anything with it?**
-  - **No — it is 100% optional.** If you prefer using `O:\` for on-demand streaming and `CloudStream_Offline` for always-offline folders, you can leave CFAPI in `Standby` or disable it in **Settings → Offline Sync & CFAPI Sync Root**.
-- **When should you open and check this folder?**
-  - When you want **per-file Pin / Unpin** inside Windows Explorer without committing an entire folder to `bisync`.
-  - When a legacy Windows application refuses to open files from a network drive letter (`O:\`) and insists on a local `C:\Users\...` path.
-  - When you want to check individual placeholder statuses or verify files you saved directly inside the Sync Root (edited files upload automatically after the configurable debounce window, default `5s`).
+- **100% optional** native Windows Cloud Files API (`CldFlt`) placeholder root with per-file **Pin** (*Always keep on this device*) / **Unpin** (*Free up space*) support and a 5-second auto-upload watcher.
+- Useful if a legacy Windows program insists on a local `C:\Users\...` path instead of a drive letter (`O:\`), or when you want to pin single files without adding their whole folder to `bisync`.
 
 ### 3. Offline Sync Folder (`C:\Users\<you>\CloudStream_Offline`)
 
-- **What it is:** A normal local folder on your SSD containing the specific cloud folders you want **100% available offline** (on flights, offline travel, or instant local-disk access for active projects).
-- CloudStream keeps each selected folder two-way synchronized with your cloud via `rclone bisync` using the tiered scheduler described below — never touching or syncing the rest of your cloud account.
+- A regular local folder holding the exact cloud folders you choose for **100% offline availability**. Secondary remotes automatically get isolated folders (`CloudStream_Offline_<remote>`) with zero collisions.
 
 ### 4. What is `rclone rcd`?
 
-- **`rclone rcd` is NOT a folder** — it is official, unmodified `rclone`'s **Remote Control Daemon** running strictly on localhost (`127.0.0.1:55721`, never exposed to your network or the internet).
-- CloudStream displays `● rclone rcd: Online` in the top-right header of the **Cloud Engines & Quick Access** card so you can confirm at a glance that the shared cloud backend is healthy.
-- Behind the scenes, `rclone rcd` handles authenticated directory listings, byte-range HTTP streaming for CFAPI placeholders, and remote connectivity checks using your existing `rclone.conf` — meaning CloudStream never parses or touches your OAuth tokens.
+- **`rclone rcd` is NOT a folder** — it is official, unmodified `rclone`'s localhost-only Remote Control Daemon (`127.0.0.1:55721`, never exposed outside your PC).
+- Shown as `● rclone rcd: Online` in the header of **Cloud Engines & Quick Access** on **Overview**.
 
 ---
 
 ## Sync Tiers Explained: Why Multiple Tiers Exist & How to Customize Schedules
 
-### Why Different Sync Tiers?
+Traditional sync clients scan every folder equally — grinding old archives at the same rate as the document you edited 30 seconds ago. CloudStream uses **4 adaptive tiers** so **active work syncs rapidly while quiet archives sleep**:
 
-Traditional sync clients like `OneDrive.exe` treat every folder identically — scanning and polling archive folders you haven't opened in 6 months at the exact same rate as the document you edited 30 seconds ago. That constant flat scanning is what drives thousands of unnecessary IOPS, high CPU, and SSD overheating.
-
-CloudStream replaces flat polling with **4 frequency tiers** so **active work syncs rapidly while quiet archives sleep**:
-
-| Tier | Name | Default Interval | Smart Sync Automatic Window | Why This Tier Exists |
+| Tier | Name | Default Interval | Smart Sync Automatic Window | Purpose |
 | :--- | :--- | :---: | :--- | :--- |
-| **Tier 0** | **Hot** | Every **5 min** | Modified within last **2 hours** | Near-real-time backup for folders you are actively editing right now |
-| **Tier 1** | **Warm** | Every **30 min** | Modified within last **48 hours** | Frequent sync for active daily/weekly projects |
-| **Tier 2** | **Cool** | Every **2 hours** | Modified within last **14 days** *(also starting tier for untouched folders)* | Keeps occasional reference folders fresh without waking the SSD often |
-| **Tier 3** | **Cold** | Every **12 hours** | Untouched for **> 14 days** | Stable offline archives stay backed up with near-zero SSD/API overhead |
+| **Tier 0** | **Hot** | Every **5 min** | Modified within last **2 hours** | Near-real-time backup for folders you are actively editing |
+| **Tier 1** | **Warm** | Every **30 min** | Modified within last **48 hours** | Frequent sync for daily/weekly projects |
+| **Tier 2** | **Cool** | Every **2 hours** | Modified within last **14 days** *(default for untouched folders)* | Keeps occasional reference folders fresh gently |
+| **Tier 3** | **Cold** | Every **12 hours** | Untouched for **> 14 days** | Stable archives with near-zero SSD/API wakeups |
 
-### Smart Sync (Adaptive) vs. Scheduled Sync (Fixed Tiers)
-
-- **Smart Sync (Default — Recommended):** Attaches a passive OS kernel watcher (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `FSEvents` on macOS) to your Offline Sync folder. While idle, it consumes **0% CPU and 0 disk IOPS**. The instant you save a file in any offline folder, that folder is promoted in RAM to **Tier 0 (Hot — 5 min)**; as hours and days pass without edits, it automatically cools down through Tiers 1, 2, and 3.
-  - Need a specific folder to stay fast (or stay quiet) regardless of edits? Click its **Tier dropdown** in **Smart Sync & Folders** to **Pin** it to any tier (`Tier 0`–`Tier 3`), or switch it back to **`Auto (Smart Adaptive)`** anytime.
-- **Scheduled Sync (Fixed Tiers):** Runs each folder strictly on its assigned fixed tier interval (`tier1`, `tier2`, or any custom tiers you create), ignoring edit recency.
-
-### How to Change Schedules & Folder Tiers (No TOML Needed!)
-
-Everything can be edited directly in **Smart Sync & Folders** and applies **live immediately**:
-1. **Switch Modes:** Click either **`Smart Sync (Adaptive Tiers)`** or **`Scheduled Sync (Fixed Tiers)`** in the top **Sync Mode** card.
-2. **Edit Smart Sync Intervals & Windows:** In Smart Sync mode, adjust any tier's **Sync Every (min)** or **Auto-Tier Window** (`hrs` / `days`) in the **Smart Sync Tier Intervals & Activity Windows** card and click **Save Smart Schedule**. *(Safety minimums enforced automatically: Tier 0 ≥ `1m`, Tier 1 ≥ `5m`, Tier 2 ≥ `15m`, Tier 3 ≥ `60m`.)*
-3. **Edit Fixed Tier Schedules:** Switch to **Scheduled Sync** to edit each tier's name and `interval (min)`, click **`+ Add Tier`** to create additional custom tiers (e.g., `tier3` every `360 min`), or remove empty tiers, then click **Save Fixed Schedule**.
-4. **Filter & Edit Individual Folders:** Use the **Filter** chips (`All`, `Tier 0 Hot`, `Tier 1 Warm`, `Tier 2 Cool`, `Tier 3 Cold` — or fixed tier names in Scheduled mode) and the search box to find folders quickly. Click the **Tier dropdown** on any row to **Pin / Auto** (Smart mode) or **move between tiers** (Scheduled mode).
-
----
-
-## Zero-Preinstall First-Time Setup (`Setup & Accounts`)
-
-CloudStream ships as a **single evergreen "Smart Thin" binary** per platform — **no pre-installs required** (`winget`, Homebrew, `curl`, `unzip`, or manual PowerShell scripts are **not** needed).
-
-### Just Download & Launch
-- **Windows (10/11, x64):** Download `cloudstream-v0.6.0-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
-- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.0-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
-- **macOS (`arm64` / `x86_64`):** Install via `cargo install --git https://github.com/rahulraj80/CloudStream` and run `cloudstream`.
-
-On first launch, CloudStream detects missing dependencies or accounts and **opens directly to `Setup & Accounts`**:
-- **Step 1 — Prerequisites (1-Click Install):**
-  - **`rclone` Cloud Engine (Required):** Direct HTTPS download from `downloads.rclone.org` with SHA-256 checksum verification and pure-Rust in-memory extraction into your user folder (**no admin rights required**). Already have `rclone`? Click **Auto-Detect**.
-  - **Virtual Drive Driver (Optional):**
-    - **Windows (`WinFsp`):** Downloads the official signed WinFsp MSI directly from GitHub Releases and runs built-in `msiexec.exe /passive` (**no `winget` needed**).
-    - **Linux (`FUSE3`):** Installs `fuse3` via `pkexec` (`apt-get update && install`, `dnf`, `zypper`, `pacman`, or `apk`).
-    - **macOS:** Built-in `rclone nfsmount` works out of the box with zero installs (**no Homebrew needed**).
-  - **SSD Sensor Helper (Windows, Optional):** 1-click **`Enable Helper (1-Click)`** UAC setup using built-in `schtasks.exe` for live NVMe/SATA temperatures & auto-throttling — zero PowerShell scripts required. *(Linux reads `/sys/class/hwmon` natively without root.)*
-- **Step 2 — Connected Cloud Accounts & Per-Account Streaming:**
-  - Every connected account gets its own **On-Demand Virtual Drive** toggle (`O:`, `G:`, ... on Windows; per-account dirs on Linux/macOS), **Windows Explorer CFAPI Placeholders (`Pin / Unpin`)** toggle, and **Include in Offline Sync** toggle.
-  - Click **Apply Streaming Changes** to mount/unmount drives live with zero restart!
-  - Manage any account with **Test & Quota**, **Reconnect** (re-auth OAuth in browser), **Edit** (non-secret options), **Set Primary**, or 2-click **Remove**.
-- **Step 3 — Add a Cloud Account (Guided Browser Wizard):**
-  - Pick a popular preset (**Microsoft OneDrive**, **Google Drive**, **Dropbox**, **Box**, **pCloud**, **MEGA**, **Nextcloud / WebDAV**, **S3 / R2 / B2**, **SFTP**) or search **All 70+ Providers...**.
-  - CloudStream runs `rclone`'s non-interactive JSON setup wizard natively inside the app — zero black terminal windows!
+- **Smart Sync (Default — Recommended):** Passive kernel watcher (`ReadDirectoryChangesW` / `inotify` / `FSEvents`, **0% idle CPU, 0 disk IOPS**) automatically promotes touched folders to **Tier 0 (Hot)** — even folders you just added, **no restart required**! Pin any folder to a fixed tier or switch back to `Auto (Smart Adaptive)` directly in the table.
+- **Scheduled Sync:** Fixed intervals (`tier1`, `tier2`, or custom `+ Add Tier`), ignoring edit recency.
+- **Cloud Folder Browser (`Browse Cloud...`):** Pick existing cloud folders straight from your remote in **Smart Sync & Folders** instead of typing case-sensitive paths by hand.
+- **Safety Guardrails:** Smart Schedule automatically clamps intervals/windows so they can never invert (`Tier 0 ≤ Tier 1 ≤ Tier 2 ≤ Tier 3`), and removing a folder uses 2-click confirmation (`Remove` / `Keep`) without touching cloud files.
 
 ---
 
 ## GUI Walkthrough (8 Tabs + Dark / Light / System Theme)
 
-Launching CloudStream opens the native desktop interface. Clicking the window close button (`×`) or **Minimize to Tray** exits the UI process completely (keeping idle CPU at **0.0%** and GPU at **0%**) while the background daemon and System Tray remain active. Left-clicking the tray icon reopens the window instantly.
+Closing the window (`×`) or clicking **Minimize to Tray** exits the UI process completely (**0.0% idle CPU / 0% GPU**). Left-click the tray icon to reopen instantly. Tabs with unsaved edits display an amber dot (`•`) in the sidebar.
 
-Use the **Dark | Light | System** toggle at the **bottom-left of the sidebar** to switch themes instantaneously (persisted automatically).
+Use the **Dark | Light | System** toggle at the **bottom-left of the sidebar** to switch themes instantaneously.
 
 ### 1. Overview (Dashboard)
 
@@ -159,141 +295,74 @@ Use the **Dark | Light | System** toggle at the **bottom-left of the sidebar** t
 | :---: | :---: |
 | ![CloudStream Dashboard Dark](screenshots/dashboard.png) | ![CloudStream Dashboard Light](screenshots/dashboard_light.png) |
 
-The **Overview** tab gives you an at-a-glance summary of every engine:
-- **SSD Thermal & Health Card:** Live Peak/Controller temperature, Composite/NAND temperature, live Read/Write MB/s throughput, SMART spare/wear indicators, and a progress bar relative to your SSD's factory warning temperature (`WCTEMP`).
-- **Sync Controls Card:** Trigger **Sync All Now** or **Sync Tier 0 (Hot)** on demand, or pause background sync OneDrive-style for **2h / 8h / 24h / Indefinite** (with a one-click **Resume** button whenever paused).
-- **Cloud Engines & Quick Access Card:** Displays `● rclone rcd: Online` in the header, plus quick-open cards for every connected account's **Virtual Drive (`O:`, `G:`, ...)**, **CFAPI Sync Root**, and **Offline Folder** (with a **Manage Accounts ↗** shortcut when multiple accounts are connected).
-
----
+- Live **SSD Thermal & Health** card (with an inline 1-click **`Enable SSD Sensor Helper`** button on Windows if not yet enabled).
+- **Sync Controls** card showing live `"Syncing now: <remote>:<folder>"`, one-click **Sync All Now** / **Sync Tier 0 (Hot)**, and OneDrive-style **Pause Sync** (`2h / 8h / 24h / Indefinite`).
+- **Cloud Engines & Quick Access** card with honest live mount status (`Online` / `Error` / `Standby`) — if a drive fails to mount, it shows a clickable **`Fix in Setup >`** link instead of a broken button.
 
 ### 2. Setup & Accounts (Zero-Preinstall + Multi-Cloud)
 
 ![CloudStream Setup and Cloud Accounts](screenshots/setup_accounts.png)
 
-Walks through **Step 1 (Prerequisites)**, **Step 2 (Connected Cloud Accounts & Per-Account On-Demand Streaming)**, and **Step 3 (Guided Browser Setup for 70+ Providers)** — all without opening a terminal or installing external package managers.
-
----
+Complete 3-step onboarding: **1-Click Prerequisites**, **Connected Accounts & Per-Account Streaming** (with `Test & Quota`, `Reconnect` / `Update Login`, `Edit`, `Open Offline`, and collision-safe drive pickers), and **Add a Cloud Account** (with inline Direct Login forms, optional Custom OAuth Client ID, and expandable built-in Beginner Guides).
 
 ### 3. Temp & Throughput Graph
 
 ![CloudStream Temp and Throughput Graph](screenshots/telemetry_graph.png)
 
-The **Temp & Throughput** tab provides an optional, ultra-lightweight live recorder (**OFF by default** so it consumes zero extra resources unless you turn it on):
-- Toggle **Record Live History** to start plotting:
-  - **Top Panel — Temperature (°C):** Amber curve tracks **Peak / Controller** temperature, Cyan curve tracks **NAND / Composite** temperature, with horizontal guide lines showing your active **Soft Throttle** and **Thermal Pause** thresholds. Hover anywhere on the chart for exact per-sample tooltips.
-  - **Bottom Panel — Disk Throughput (MB/s):** Emerald bars show **Read MB/s** and Violet bars show **Write MB/s**, computed from cumulative kernel/SMART I/O counters (**0 extra disk I/O**).
-- Choose a sample cadence (`5s`, `15s`, or `30s`), clear the ~34 KB in-RAM ring buffer, or click **Export CSV** to save a timestamped log to your Desktop.
-
----
+Optional in-RAM live recorder (**OFF by default**, ~34 KB RAM, 0 extra disk I/O). Plots Peak/Controller and NAND temperatures alongside Read/Write MB/s throughput, with CSV export.
 
 ### 4. Smart Sync & Folders
 
 ![CloudStream Smart Sync and Folders](screenshots/smart_sync.png)
 
-The **Smart Sync & Folders** tab gives full GUI control over offline mirroring, schedules, and **multi-remote mapping**:
-- **Sync Mode Switcher:** Crisp segmented buttons to switch between **Smart Sync (Adaptive Tiers)** and **Scheduled Sync (Fixed Tiers)**.
-- **Multi-Remote Strategy Toggle:**
-  - **`Separate Folders per Remote` (Default):** Assign each folder to a specific cloud backend (`onedrive`, `gdrive`, ...) — or pick **`All Remotes (Mirror)`** on individual critical folders. Secondary remotes automatically use isolated local folders (`CloudStream_Offline_<remote>`) with zero collisions.
-  - **`Mirror Folders to All Active Remotes`:** Synchronizes every offline folder sequentially across all sync-enabled cloud accounts (`Local ↔ Remote 1`, then `Local ↔ Remote 2`) for multi-cloud redundancy.
-- **Inline Schedule Editor:** Edit Smart Sync intervals & promotion/cooldown windows — or Fixed Tier names & intervals (including `+ Add Tier`) — and save live without restarting.
-- **Add Remote Folder:** Type any remote path, pick its target remote (`All Remotes` or a specific account) and tier, and click **`+ Add Folder`**.
-- **Tier & Remote Filter Bar + Search:** Filter by tier chips (`All`, `Tier 0 Hot`, `Tier 1 Warm`, `Tier 2 Cool`, `Tier 3 Cold`, or fixed tier names), by **Remote** dropdown, or search by folder name.
-- **Inline Editing:** Change any folder's **Remote** assignment or **Tier (`Pin` / `Auto` or fixed tier)** directly inside the table.
-
----
+Mode-aware **Add Remote Folder** bar (picks `Auto / Pin Tier 0..3` in Smart Sync mode or Fixed Tiers in Scheduled mode), inline **`Browse Cloud...`** folder picker, **Multi-Remote** strategy toggle (`Separate Folders per Remote` vs `Mirror Folders to All Active Remotes`), tier/remote filter chips, search, per-row `Sync` / `Open` / 2-click `×` remove, and live-clamped inline schedule editor.
 
 ### 5. Speed & Thermal Guard
 
 ![CloudStream Speed and Thermal Guard](screenshots/perf_thermal.png)
 
-CloudStream keeps **Performance** and **Thermal Protection** strictly decoupled:
-- **Performance Profile (Left):** Sets your preferred throughput while the SSD is cool:
-  - **Quiet:** `15 MB/s`, 1 transfer
-  - **Normal (Recommended):** `40 MB/s`, 2 transfers
-  - **Full Speed:** Uncapped, 4 transfers
-- **Thermal Guard (Right):** Independent safety override with **6°C hysteresis** that intervenes *only* if your SSD heats up:
-  - **Conservative:** Soft-throttle `62°C` · Pause `68°C` · Resume `62°C`
-  - **Balanced (Recommended):** Soft-throttle `65°C` · Pause `72°C` · Resume `66°C`
-  - **Relaxed:** Soft-throttle `70°C` · Pause `76°C` · Resume `70°C`
-  - **Off:** Disables thermal overrides
-- The green summary bar at the bottom always displays your **current effective speed** and live thermal state.
+Decoupled **Performance Profile** (`Quiet 15M` / `Normal 40M` / `Full Speed`) and independent **Thermal Guard** override (`Conservative 62/68°C` / `Balanced 65/72°C` / `Relaxed 70/76°C` / `Off`, 6°C hysteresis).
 
----
-
-### 6. Settings (GUI-First)
+### 6. Settings (GUI-First, Live Hot-Reload)
 
 ![CloudStream Settings](screenshots/settings.png)
 
-The dedicated **Settings** tab lets you configure CloudStream directly without editing config files:
-- **General & Virtual Cloud Drive:** Login auto-start toggle, WinFsp/FUSE mount enable, Drive Letter / Mount Directory, Volume Name, Windows Network Mode, **VFS Cache Cap** (`512M` / `1G` / `2G` / `5G` / `10G` presets + custom input), **Cache Eviction Age** (`30m` / `1h` / `6h` / `24h`), and Read Chunk Size.
-- **Offline Sync & CFAPI Sync Root:** Toggle Offline Bisync, set Offline Mirror Folder, toggle optional Windows CFAPI Sync Root, configure Auto-upload & Debounce seconds.
-- **rclone Backend & SSD Telemetry:** Configure Remote Name, `rclone` binary path, `rclone.conf` path, `rcd` local port, SSD Drive Index, and telemetry poll interval.
-- **Save Settings:** Click **Save Settings** in the top-right to persist immediately (CloudStream tells you right away if a mount/engine change needs a quick restart).
-- **Advanced Configuration (Secondary):** A secondary **Open `cloudstream.toml` (Advanced)** button at the bottom remains available for power users.
+Change startup behavior, Virtual Drive settings, VFS Cache Cap, Cache Eviction Age, CFAPI Sync Root, `rclone` paths, and SSD telemetry polling directly without editing TOML — **Save Settings** syncs cleanly with your Primary account and **hot-reloads streaming engines live** with zero restart required. Raw `cloudstream.toml` remains available as a secondary advanced button at the bottom.
 
----
-
-### 7. Logs
+### 7. Logs (Built-In Viewer)
 
 ![CloudStream Activity Logs](screenshots/logs.png)
 
-The dedicated **Logs** tab gives you a clean, full-height event console:
-- Inspect the live in-RAM event ring buffer (sync completions, thermal guard transitions, pause/resume actions, config saves).
-- One-click **Open Engine Logs Folder** (opens `%LOCALAPPDATA%\CloudStream\logs` containing `rcd.log` and `winfsp_mount.log`), **Copy All Logs**, and **Clear Logs**.
-
----
+Switch directly between **`Live Activity`**, **`Mount Logs`**, **`Bisync Log`**, and **`Engine (rcd)`** inside the app — errors highlight in coral, warnings in amber, and you can refresh, copy, or open the logs folder with one click.
 
 ### 8. About & Links
 
 ![CloudStream About and Links](screenshots/about.png)
 
-The **About & Links** tab gives quick access to:
-- Installed version, license (`Apache-2.0`), and platform details.
-- Direct browser buttons to the **GitHub Repository**, **User Guide & Docs**, **Releases & Updates**, **Issue Tracker**, and **Apache-2.0 License**.
-- **Environment & Diagnostics:** Detected `rclone` version, `WinFsp` status, thermal telemetry status, and a one-click **Copy Diagnostics** button (copies a privacy-safe summary with no personal paths or filenames).
+Version, `Apache-2.0` license, direct browser links to GitHub/Docs/Releases/Issues, and privacy-safe **Copy Diagnostics**.
 
 ---
 
 ## System Tray Quick Controls
 
-Right-clicking the CloudStream icon in the Windows notification area (or Linux StatusNotifierItem tray) gives instant access without opening the window:
+Right-clicking the CloudStream tray icon gives instant access to controls — and **every mode, speed, and thermal change persists to `cloudstream.toml` automatically**:
 
 - **Open CloudStream Dashboard** *(or left-click the tray icon)*
-- **Sync Immediately** → `Sync All`, `Tier 0 (Hot)`, `Tier 1`, `Tier 2`
-- **Pause Sync** → `2 Hours`, `8 Hours`, `24 Hours`, `Indefinite`, `Resume Sync Now`
-- **Sync Mode** → `Smart Sync` / `Scheduled Sync`
-- **Performance (When Cool)** → `Quiet` / `Normal` / `Full Speed`
-- **Thermal Guard (Overrides Speed)** → Live temp readout + `Conservative` / `Balanced` / `Relaxed` / `Off`
-- **Quick Open** → CFAPI Folder, WinFsp `O:` Drive, Offline Folder, `cloudstream.toml`
-- **About CloudStream...** & **Project Website (GitHub)**
-- **Exit CloudStream**
-
-Hovering over the tray icon displays a live 4-line status summary:
-```text
-CloudStream — Smart Sync
-SSD: NAND 36°C / Ctrl 48°C (Cool)
-I/O: R 1.2 / W 0.4 MB/s
-Normal 40M | Guard: Balanced
-```
+- **Sync Immediately** → adapts to active mode (`Tier 0 Hot` in Smart Sync, Fixed Tiers in Scheduled Sync) + `Sync All`
+- **Pause Sync** → `2h`, `8h`, `24h`, `Indefinite`, `Resume Sync Now`
+- **Sync Mode** / **Performance (When Cool)** / **Thermal Guard (Overrides Speed)**
+- **Quick Open** → live CFAPI folder, live Virtual Drive letter (e.g. `WinFsp O:`), live Offline Folder, **`Restart Cloud Streaming Engines`**, `cloudstream.toml`
+- **About CloudStream...**, **Project Website (GitHub)**, and **Exit CloudStream**
 
 ---
 
 ## Optional: Live SSD Temperature Helper
 
-On Windows, reading raw NVMe SMART sensors (`\\.\PhysicalDrive0`) requires Administrator privileges, while your desktop GUI/tray runs cleanly as a normal non-admin user.
+On Windows, raw NVMe SMART sensors (`\\.\PhysicalDrive0`) require Administrator privileges while your desktop app runs cleanly as a normal user.
 
-To enable live NVMe/SATA temperatures and disk throughput in a non-admin session, register an elevated startup task once (from an **Administrator PowerShell**):
+The easiest way to enable live temperatures is simply clicking **`Enable Helper (1-Click)`** in **Setup & Accounts → Step 1** (or inline on **Overview** / **Temp & Throughput**) and approving the Windows UAC prompt — CloudStream registers the `CloudStream-ThermalDaemon` startup task automatically via built-in `schtasks.exe`.
 
-```powershell
-$action = New-ScheduledTaskAction -Execute "C:\Program Files\CloudStream\cloudstream.exe" `
-    -Argument "--config `"$env:APPDATA\CloudStream\cloudstream.toml`" thermal-daemon"
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -RunLevel Highest
-Register-ScheduledTask -TaskName "CloudStream-ThermalDaemon" -Action $action -Trigger $trigger -Principal $principal -Force
-Start-ScheduledTask -TaskName "CloudStream-ThermalDaemon"
-```
-
-The daemon polls every 5 seconds (~10 MB RAM, 0% CPU) and publishes sanitized sensor metrics to `C:\ProgramData\CloudStream\thermal.json`.
+*(Linux reads `/sys/class/hwmon` and `/proc/diskstats` natively without root.)*
 
 ---
 
@@ -303,7 +372,7 @@ The daemon polls every 5 seconds (~10 MB RAM, 0% CPU) and publishes sanitized se
 cloudstream.exe                             # Launch GUI + System Tray + engines (default)
 cloudstream.exe run --minimized             # Start quietly minimized in System Tray
 cloudstream.exe run --no-gui                # System Tray only (headless background mode)
-cloudstream.exe ui [--tab settings]         # Open the on-demand GUI (optional --tab / --theme)
+cloudstream.exe ui [--tab setup]            # Open the on-demand GUI (optional --tab / --theme)
 cloudstream.exe init-config                 # Generate default cloudstream.toml
 cloudstream.exe status                      # Print engine, mount, startup & SSD status
 cloudstream.exe temp                        # Print live SSD sensors, factory limits & guard decision
@@ -312,6 +381,7 @@ cloudstream.exe sync-now --tier all         # Trigger immediate thermal-checked 
 cloudstream.exe pin "<path>"                # CFAPI Pin ("Always keep on this device")
 cloudstream.exe unpin "<path>"              # CFAPI Unpin ("Free up space" / cloud-only)
 cloudstream.exe startup enable|disable|status
+cloudstream.exe install-thermal-daemon      # Register & start elevated SSD sensor task (admin)
 cloudstream.exe thermal-daemon              # Elevated telemetry publisher (for SYSTEM task)
 ```
 
@@ -319,7 +389,10 @@ cloudstream.exe thermal-daemon              # Elevated telemetry publisher (for 
 
 ## Troubleshooting
 
-- **SSD Temperature shows `N/A`:** Install the optional `CloudStream-ThermalDaemon` scheduled task above, or run `cloudstream temp` from an elevated terminal. Some virtual machines and USB bridges do not expose SMART temperature sensors; in that case Thermal Guard stays in safe standby without blocking sync.
-- **`O:\` drive does not appear:** Ensure `WinFsp` is installed (`winget install WinFsp.WinFsp`) and `rclone.remote_name` in **Settings** matches a working remote in `rclone listremotes`.
-- **Single-instance behavior:** Launching `cloudstream.exe` when it is already running in the tray automatically brings the existing window to the foreground instead of spawning duplicate daemons.
-- **Check logs:** Open the dedicated **Logs** tab in the GUI or click **Open Engine Logs Folder** (`%LOCALAPPDATA%\CloudStream\logs\` containing `rcd.log` and `winfsp_mount.log`).
+- **Account setup failed or cancelled:** CloudStream automatically rolls back incomplete stubs from `rclone.conf` so broken accounts never get mounted. Check the inline error message and verify credentials using **Step-by-Step Guide** in Step 3.
+- **Google Drive warns `"App not verified"`:** Normal when using your own personal Client ID. Click **Advanced → Go to CloudStream (unsafe)**.
+- **Google Drive asks to sign in again every 7 days:** Open [Google Auth Platform → Audience](https://console.cloud.google.com/auth/overview) and click **PUBLISH APP** (Step 5 in the Google Drive guide above).
+- **MEGA fails with `"Object not found"`:** Log in once at [mega.nz/login](https://mega.nz/login) in a web browser first so MEGA creates your encryption keys, then click **`Update Login`** on MEGA in Step 2.
+- **Mount shows `Error` on Overview:** Click **`Fix in Setup >`** on the account card or open **Logs → Mount Logs** directly in-app to inspect the exact `rclone` error line.
+- **SSD Temperature shows `Standby`:** Click **`Enable Helper (1-Click)`** in **Overview** or **Setup & Accounts → Step 1** and approve UAC. (Some VMs and USB enclosures do not expose SMART temperature sensors.)
+- **Single-instance behavior:** Launching `cloudstream.exe` when already running brings the existing window to the front instead of spawning duplicate daemons.

@@ -79,7 +79,7 @@ A background cloud sync client should be invisible. Instead, Microsoft's bloated
 
 **CloudStream** keeps your official, unmodified **`rclone`** binary as the universal cloud transport (giving you instant support for **OneDrive, Google Drive, Dropbox, S3, SharePoint, WebDAV, and 70+ providers**) and provides the entire native OS integration layer in a single lightweight Rust binary for **Windows, Linux, and macOS**:
 
-- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern 8-tab desktop app (*Overview, Setup & Accounts, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings, Logs, About & Links*) with a bottom-left **Dark / Light / System** theme toggle, full GUI-first Settings, and **100% zero-preinstall 1-click setup** (auto-downloads `rclone`, `WinFsp`/`FUSE3`, and Windows SSD Sensor Helper with no `winget`, Homebrew, or terminal required!), running as an **on-demand UI process** over localhost IPC for **true `0.0%` idle CPU, `0%` GPU, and ~21 MB daemon RAM**
+- **First-Class Native Rust GUI (`eframe`/`egui`)** — modern 8-tab desktop app (*Overview, Setup & Accounts, Temp & Throughput, Smart Sync & Folders, Speed & Thermal Guard, Settings, Logs, About & Links*) with a bottom-left **Dark / Light / System** theme toggle, full GUI-first Settings with **live hot-reload**, **direct credential login forms** (MEGA, Nextcloud/WebDAV, S3/R2, B2, SFTP, SMB, FTP), **built-in step-by-step beginner provider guides** with verified direct console links (including Google Drive's 3-minute personal Client ID recipe), an inline **Cloud Folder Browser**, built-in **Mount / Bisync / Engine log viewer tabs**, and **100% zero-preinstall 1-click setup**, running as an **on-demand UI process** over localhost IPC for **true `0.0%` idle CPU, `0%` GPU, and ~17–21 MB daemon RAM**
 - **Optional Live Temp & Throughput History Graph (OFF by default)** — plots SSD Controller/NAND temperatures alongside live Read/Write MB/s using a ~34 KB in-RAM ring buffer and **0 extra disk I/O**, with CSV export
 - **Native On-Demand Streaming on Every OS:**
   - **Windows:** Native **Cloud Files API (`CldFlt`)** Explorer placeholders + lazy browsing + `Pin`/`Unpin` + **WinFsp Virtual Drive (`O:\`)** (`--network-mode`) + Win32 Job Object automatic child cleanup
@@ -195,9 +195,9 @@ Just download the single **CloudStream** executable for your platform and launch
 
 ### Pre-Built Binaries (Windows & Linux)
 Download the latest release binary from **[GitHub Releases](https://github.com/rahulraj80/CloudStream/releases)**:
-- `cloudstream-v0.6.0-windows-x64.exe` — Windows 10/11 (x64)
-- `cloudstream-v0.6.0-linux-x64` — Linux (Intel/AMD 64-bit)
-- `cloudstream-v0.6.0-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
+- `cloudstream-v0.6.1-windows-x64.exe` — Windows 10/11 (x64)
+- `cloudstream-v0.6.1-linux-x64` — Linux (Intel/AMD 64-bit)
+- `cloudstream-v0.6.1-linux-aarch64` — Linux (ARM64 / Raspberry Pi / OCI ARM)
 
 ### Install or Build via Cargo (Windows, Linux & macOS)
 
