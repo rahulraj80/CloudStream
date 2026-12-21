@@ -58,6 +58,8 @@ pub enum UiAction {
         tier_idx: usize,
         #[serde(default)]
         remote_target: Option<String>,
+        #[serde(default)]
+        smart_pin: Option<String>,
     },
     RemoveFolder { folder: String },
     UpdateSmartSchedule {
@@ -217,7 +219,7 @@ async fn handle_connection(
     } else if first_line.starts_with("POST /action") {
         match serde_json::from_slice::<UiAction>(body) {
             Ok(action) => {
-                let res = apply_action(action, cfg, cfg_path, state, cmd_tx, engine_tx);
+                let res = apply_action(action, cfg, cfg_path, state, ledger, cmd_tx, engine_tx);
                 (
                     "HTTP/1.1 200 OK",
                     serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()),
@@ -256,6 +258,15 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Persists runtime mode, performance, thermal policy, and telemetry recording flags back to `cloudstream.toml`.
+pub fn persist_config_direct(
+    cfg: &Arc<Mutex<AppConfig>>,
+    cfg_path: &PathBuf,
+    state: &Arc<Mutex<RuntimeState>>,
+) -> ActionResponse {
+    persist_config(cfg, cfg_path, state)
+}
+
 fn persist_config(
     cfg: &Arc<Mutex<AppConfig>>,
     cfg_path: &PathBuf,
@@ -287,6 +298,7 @@ fn apply_action(
     cfg: &Arc<Mutex<AppConfig>>,
     cfg_path: &PathBuf,
     state: &Arc<Mutex<RuntimeState>>,
+    ledger: &Arc<Mutex<SmartActivityLedger>>,
     cmd_tx: &SyncCommandSender,
     engine_tx: &EngineControlSender,
 ) -> ActionResponse {
@@ -379,6 +391,7 @@ fn apply_action(
             folder,
             tier_idx,
             remote_target,
+            smart_pin,
         } => {
             let clean = folder.trim().replace('\\', "/").trim_matches('/').to_string();
             if !clean.is_empty() {
@@ -391,18 +404,42 @@ fn apply_action(
                         folders: Vec::new(),
                     });
                 }
-                if !c.bisync.tiers[tier_idx]
-                    .folders
+                let already_exists = c
+                    .bisync
+                    .tiers
                     .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&clean))
-                {
+                    .any(|t| t.folders.iter().any(|f| f.eq_ignore_ascii_case(&clean)));
+                if !already_exists {
                     c.bisync.tiers[tier_idx].folders.push(clean.clone());
                 }
                 if let Some(rt) = remote_target {
                     c.set_folder_remote(&clean, &rt);
                 }
+                if let Some(pin) = smart_pin {
+                    c.smart_sync.set_pinned_tier(&clean, Some(pin));
+                }
+                drop(c);
+                if let Ok(mut lg) = ledger.lock() {
+                    lg.folders
+                        .entry(clean.clone())
+                        .or_insert_with(|| FolderActivity {
+                            folder: clean.clone(),
+                            last_modified_utc: None,
+                            last_synced_utc: None,
+                            recent_touches: 0,
+                            has_pending_local_changes: false,
+                        });
+                }
+                state
+                    .lock()
+                    .unwrap()
+                    .push_log(format!("Added offline folder '{}'.", clean));
             }
-            persist_config(cfg, cfg_path, state)
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok && !clean.is_empty() {
+                resp.message = format!("Added '{}' to Offline Sync.", clean);
+            }
+            resp
         }
         UiAction::RemoveFolder { folder } => {
             {
@@ -411,8 +448,23 @@ fn apply_action(
                     t.folders.retain(|f| !f.eq_ignore_ascii_case(&folder));
                 }
                 c.smart_sync.set_pinned_tier(&folder, None);
+                c.bisync
+                    .folder_remotes
+                    .retain(|k, _| !k.eq_ignore_ascii_case(&folder));
             }
-            persist_config(cfg, cfg_path, state)
+            if let Ok(mut lg) = ledger.lock() {
+                lg.folders.retain(|k, _| !k.eq_ignore_ascii_case(&folder));
+                lg.dirty = true;
+            }
+            state
+                .lock()
+                .unwrap()
+                .push_log(format!("Removed '{}' from offline sync.", folder));
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = format!("Removed '{}' from offline sync (cloud files untouched).", folder);
+            }
+            resp
         }
         UiAction::UpdateSmartSchedule {
             tier0_minutes,
@@ -617,11 +669,10 @@ fn apply_action(
             }
         }
         UiAction::SaveAppSettings(new_cfg) => {
-            let restart_needed = {
+            let reload_needed = {
                 let mut c = cfg.lock().unwrap();
-                let need_restart = c.rclone.binary_path != new_cfg.rclone.binary_path
+                let need_reload = c.rclone.binary_path != new_cfg.rclone.binary_path
                     || c.rclone.config_path != new_cfg.rclone.config_path
-                    || c.rclone.remote_name != new_cfg.rclone.remote_name
                     || c.rclone.rcd_port != new_cfg.rclone.rcd_port
                     || c.winfsp.enabled != new_cfg.winfsp.enabled
                     || c.winfsp.drive_letter != new_cfg.winfsp.drive_letter
@@ -634,10 +685,15 @@ fn apply_action(
                     || c.cfapi.enabled != new_cfg.cfapi.enabled
                     || c.cfapi.sync_root_path != new_cfg.cfapi.sync_root_path
                     || c.cfapi.upload_watcher_enabled != new_cfg.cfapi.upload_watcher_enabled
-                    || c.thermal.drive_index != new_cfg.thermal.drive_index;
+                    || c.bisync.offline_root != new_cfg.bisync.offline_root;
 
-                // Preserve live schedule/tiers/performance/thermal-policy owned by dedicated tabs
+                // Preserve live schedule/tiers/performance/thermal-policy owned by dedicated tabs,
+                // and preserve current primary remote identity managed by Setup & Accounts.
+                let cur_primary_name = c.rclone.remote_name.clone();
                 c.rclone = new_cfg.rclone;
+                if !cur_primary_name.is_empty() {
+                    c.rclone.remote_name = cur_primary_name;
+                }
                 c.winfsp = new_cfg.winfsp;
                 c.cfapi.enabled = new_cfg.cfapi.enabled;
                 c.cfapi.sync_root_path = new_cfg.cfapi.sync_root_path;
@@ -648,17 +704,44 @@ fn apply_action(
                 c.thermal.drive_index = new_cfg.thermal.drive_index;
                 c.thermal.poll_interval_secs = new_cfg.thermal.poll_interval_secs.max(3);
                 c.thermal.max_composite_temp_c = new_cfg.thermal.max_composite_temp_c.clamp(45, 85);
-                need_restart
+
+                // Keep primary remote profile (remotes[0]) in sync so normalize_remotes() never reverts Settings edits!
+                let p_mount_enabled = c.winfsp.enabled;
+                let p_drive_letter = c.winfsp.drive_letter.trim().to_string();
+                let p_volume_name = c.winfsp.volume_name.trim().to_string();
+                let p_cfapi_enabled = c.cfapi.enabled;
+                let p_cfapi_root = c.cfapi.sync_root_path.trim().to_string();
+                let p_offline_root = c.bisync.offline_root.trim().to_string();
+                if let Some(primary) = c.remotes.first_mut() {
+                    primary.mount_enabled = p_mount_enabled;
+                    if !p_drive_letter.is_empty() {
+                        primary.mount_target = p_drive_letter;
+                    }
+                    if !p_volume_name.is_empty() {
+                        primary.volume_name = p_volume_name;
+                    }
+                    primary.cfapi_enabled = p_cfapi_enabled;
+                    if !p_cfapi_root.is_empty() {
+                        primary.cfapi_sync_root = p_cfapi_root;
+                    }
+                    if !p_offline_root.is_empty() {
+                        primary.offline_root = p_offline_root;
+                    }
+                }
+                need_reload
             };
-            state.lock().unwrap().push_log(if restart_needed {
-                "Saved settings to cloudstream.toml (restart CloudStream to apply mount/engine changes)."
+            state.lock().unwrap().push_log(if reload_needed {
+                "Saved settings to cloudstream.toml & hot-reloading streaming engines live."
             } else {
                 "Saved settings to cloudstream.toml (applied live)."
             });
             let mut resp = persist_config(cfg, cfg_path, state);
+            if reload_needed {
+                let _ = engine_tx.send(EngineControlCmd::Reload);
+            }
             if resp.ok {
-                resp.message = if restart_needed {
-                    "Settings saved! Restart CloudStream from the tray to apply mount/engine changes.".into()
+                resp.message = if reload_needed {
+                    "Settings saved and applied live! Virtual drives are reloading.".into()
                 } else {
                     "Settings saved and applied live.".into()
                 };

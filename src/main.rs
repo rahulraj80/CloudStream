@@ -549,6 +549,8 @@ fn main() -> Result<()> {
 
                 let mut mounts: Vec<WinFspMount> = Vec::new();
                 let mut active_mounts: Vec<(String, String)> = Vec::new();
+                let mut mount_errors: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
                 let mut cfapi_conns: Vec<cfapi::CfApiConnection> = Vec::new();
                 let mut active_cfapi_roots: Vec<(String, String)> = Vec::new();
 
@@ -577,20 +579,13 @@ fn main() -> Result<()> {
                             match m.start() {
                                 Ok(()) => {
                                     active_mounts.push((rem.name.clone(), rem.mount_target.clone()));
-                                    if let Ok(mut st) = bg_state.lock() {
-                                        st.push_log(format!(
-                                            "{} mount {} ready for '{}'.",
-                                            winfsp::mount_engine_name(),
-                                            rem.mount_target,
-                                            rem.name
-                                        ));
-                                    }
                                     mounts.push(m);
                                 }
                                 Err(e) => {
                                     warn!("Mount warning [{}]: {}", rem.name, e);
+                                    mount_errors.insert(rem.name.clone(), e.to_string());
                                     if let Ok(mut st) = bg_state.lock() {
-                                        st.push_log(format!("Mount warning [{}]: {}", rem.name, e));
+                                        st.push_log(format!("Mount error [{}]: {}", rem.name, e));
                                     }
                                 }
                             }
@@ -656,15 +651,43 @@ fn main() -> Result<()> {
                     }
                 }
 
+                // Verify spawned mount processes survived initial login/handshake (honest status!)
+                if !mounts.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    let mut surviving = Vec::new();
+                    for mut m in mounts {
+                        if let Some(err) = m.check_exited_error() {
+                            let rname = m.remote_name().to_string();
+                            warn!("Mount exited immediately [{}]: {}", rname, err);
+                            active_mounts.retain(|(n, _)| !n.eq_ignore_ascii_case(&rname));
+                            mount_errors.insert(rname.clone(), err.clone());
+                            if let Ok(mut st) = bg_state.lock() {
+                                st.push_log(format!("Mount failed [{}]: {}", rname, err));
+                            }
+                        } else {
+                            if let Ok(mut st) = bg_state.lock() {
+                                st.push_log(format!(
+                                    "{} mount {} ready for '{}'.",
+                                    winfsp::mount_engine_name(),
+                                    m.drive_target(),
+                                    m.remote_name()
+                                ));
+                            }
+                            surviving.push(m);
+                        }
+                    }
+                    mounts = surviving;
+                }
+
                 if let Ok(mut st) = bg_state.lock() {
                     st.winfsp_mounted = !active_mounts.is_empty();
                     st.cfapi_connected = !active_cfapi_roots.is_empty();
                     st.active_mounts = active_mounts;
                     st.active_cfapi_roots = active_cfapi_roots;
+                    st.mount_errors = mount_errors;
                 }
 
                 if cfg.bisync.enabled {
-                    let folders = cfg.all_offline_folders();
                     for root in cfg.all_offline_roots() {
                         if !existing_watched_roots
                             .iter()
@@ -672,7 +695,7 @@ fn main() -> Result<()> {
                         {
                             smart_sync::spawn_offline_activity_watcher(
                                 root.clone(),
-                                folders.clone(),
+                                bg_cfg.clone(),
                                 bg_ledger.clone(),
                                 bg_shutdown.clone(),
                             );
@@ -716,7 +739,7 @@ fn main() -> Result<()> {
                 }
             }));
 
-            // Spawn background engine hot-reload listener
+            // Spawn background engine hot-reload + mount liveness monitor
             {
                 let eng = engines.clone();
                 let bg_cfg = cfg_shared.clone();
@@ -725,6 +748,7 @@ fn main() -> Result<()> {
                 let bg_shutdown = shutdown.clone();
                 let rt_h = rt.handle().clone();
                 rt.spawn(async move {
+                    let mut ticks: u32 = 0;
                     while !bg_shutdown.load(Ordering::Relaxed) {
                         tokio::select! {
                             Some(ipc::EngineControlCmd::Reload) = engine_rx.recv() => {
@@ -763,7 +787,32 @@ fn main() -> Result<()> {
                                 g.watched_offline_roots = watched;
                                 g.watcher_shutdowns = wsh;
                             }
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                                ticks = ticks.wrapping_add(1);
+                                if ticks % 6 == 0 {
+                                    let mut exited: Vec<(String, String)> = Vec::new();
+                                    if let Ok(mut g) = eng.lock() {
+                                        g.mounts.retain_mut(|m| {
+                                            if let Some(err) = m.check_exited_error() {
+                                                exited.push((m.remote_name().to_string(), err));
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                    }
+                                    if !exited.is_empty() {
+                                        if let Ok(mut st) = bg_state.lock() {
+                                            for (rname, err) in exited {
+                                                st.active_mounts.retain(|(n, _)| !n.eq_ignore_ascii_case(&rname));
+                                                st.mount_errors.insert(rname.clone(), err.clone());
+                                                st.push_log(format!("Mount stopped [{}]: {}", rname, err));
+                                            }
+                                            st.winfsp_mounted = !st.active_mounts.is_empty();
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -786,11 +835,11 @@ fn main() -> Result<()> {
             rt.spawn(ipc::spawn_ipc_server(
                 ipc_port,
                 bg_cfg.clone(),
-                bg_cfg_path,
+                bg_cfg_path.clone(),
                 bg_state.clone(),
                 bg_ledger.clone(),
                 bg_cmd_tx,
-                bg_engine_tx,
+                bg_engine_tx.clone(),
                 bg_shutdown.clone(),
             ));
 
@@ -798,12 +847,11 @@ fn main() -> Result<()> {
             let cfg_path_str = cfg_path.to_string_lossy().into_owned();
             if !no_tray {
                 tray::run_tray_thread(
-                    cfg.cfapi.sync_root_path.clone(),
-                    cfg.winfsp.drive_letter.clone(),
-                    cfg.bisync.offline_root.clone(),
-                    cfg_path_str.clone(),
+                    bg_cfg.clone(),
+                    bg_cfg_path,
                     state.clone(),
                     cmd_tx.clone(),
+                    bg_engine_tx,
                     shutdown.clone(),
                 );
             }

@@ -4,7 +4,7 @@ use crate::smart_sync::{SmartActivityLedger, SmartTier};
 use crate::thermal::{self, SsdThermalReading, TelemetrySample, ThermalOverrideState};
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +51,9 @@ pub struct RuntimeState {
     /// Multi-remote live active CFAPI Sync Roots `(remote_name, sync_root_path)`
     #[serde(default)]
     pub active_cfapi_roots: Vec<(String, String)>,
+    /// Per-remote virtual drive mount error reasons (cleared on successful mount/reload)
+    #[serde(default)]
+    pub mount_errors: BTreeMap<String, String>,
     /// In-memory activity log ring buffer (last 200 events)
     pub logs: VecDeque<String>,
 }
@@ -82,6 +85,7 @@ impl RuntimeState {
             cfapi_connected: false,
             active_mounts: Vec::new(),
             active_cfapi_roots: Vec::new(),
+            mount_errors: BTreeMap::new(),
             logs: VecDeque::with_capacity(200),
         }
     }

@@ -219,7 +219,7 @@ pub fn is_ignored_filename(rel_path: &str) -> bool {
 #[cfg(windows)]
 pub fn spawn_offline_activity_watcher(
     offline_root: String,
-    configured_folders: Vec<String>,
+    cfg: Arc<Mutex<AppConfig>>,
     ledger: Arc<Mutex<SmartActivityLedger>>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -294,16 +294,21 @@ pub fn spawn_offline_activity_watcher(
                 let rel_slash = rel_win.replace('\\', "/");
 
                 if !is_ignored_filename(&rel_slash) {
+                    let configured_folders = cfg
+                        .lock()
+                        .map(|c| c.all_offline_folders())
+                        .unwrap_or_default();
+                    let rl = rel_slash.to_ascii_lowercase();
                     if let Some(matched) = configured_folders.iter().find(|f| {
-                        let fl = f.to_ascii_lowercase();
-                        let rl = rel_slash.to_ascii_lowercase();
-                        rl == fl || rl.starts_with(&format!("{}/", fl))
+                        let (_, raw_rel) = AppConfig::parse_folder_entry(f);
+                        let fl = raw_rel.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+                        !fl.is_empty() && (rl == fl || rl.starts_with(&format!("{}/", fl)))
                     }) {
                         if let Ok(mut guard) = ledger.lock() {
                             guard.record_touch(matched);
                         }
                         info!(
-                            "Smart Sync: '{}' touched -> promoted to Tier 0 (5 min)",
+                            "Smart Sync: '{}' touched -> promoted to Tier 0 (Hot)",
                             matched
                         );
                     }
@@ -423,7 +428,7 @@ pub fn spawn_cfapi_upload_watcher(
 #[cfg(unix)]
 pub fn spawn_offline_activity_watcher(
     offline_root: String,
-    configured_folders: Vec<String>,
+    cfg: Arc<Mutex<AppConfig>>,
     ledger: Arc<Mutex<SmartActivityLedger>>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -476,16 +481,21 @@ pub fn spawn_offline_activity_watcher(
                         if is_ignored_filename(&rel_slash) {
                             continue;
                         }
+                        let configured_folders = cfg
+                            .lock()
+                            .map(|c| c.all_offline_folders())
+                            .unwrap_or_default();
+                        let rl = rel_slash.to_ascii_lowercase();
                         if let Some(matched) = configured_folders.iter().find(|f| {
-                            let fl = f.to_ascii_lowercase();
-                            let rl = rel_slash.to_ascii_lowercase();
-                            rl == fl || rl.starts_with(&format!("{}/", fl))
+                            let (_, raw_rel) = AppConfig::parse_folder_entry(f);
+                            let fl = raw_rel.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+                            !fl.is_empty() && (rl == fl || rl.starts_with(&format!("{}/", fl)))
                         }) {
                             if let Ok(mut guard) = ledger.lock() {
                                 guard.record_touch(matched);
                             }
                             info!(
-                                "Smart Sync: '{}' touched -> promoted to Tier 0 (5 min)",
+                                "Smart Sync: '{}' touched -> promoted to Tier 0 (Hot)",
                                 matched
                             );
                         }

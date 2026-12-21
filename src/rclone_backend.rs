@@ -79,6 +79,63 @@ struct ListResponse {
     list: Vec<RcloneListItem>,
 }
 
+/// Extracts the most useful human-readable error line from rclone stderr or log text.
+pub fn extract_last_error_line(text: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = strip_rclone_log_prefix(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let up = trimmed.to_ascii_uppercase();
+        if up.contains("CRITICAL") || up.contains("ERROR") || up.contains("FAILED TO") {
+            return Some(cleaned.to_string());
+        }
+        if fallback.is_none() && !up.contains("NOTICE:") && !up.contains("INFO  :") {
+            fallback = Some(cleaned.to_string());
+        }
+    }
+    fallback
+}
+
+fn strip_rclone_log_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    // Strip leading "YYYY/MM/DD HH:MM:SS "
+    if s.len() > 20
+        && s.as_bytes().get(4) == Some(&b'/')
+        && s.as_bytes().get(7) == Some(&b'/')
+        && s.as_bytes().get(10) == Some(&b' ')
+    {
+        s = s[20..].trim();
+    }
+    for prefix in ["CRITICAL:", "ERROR :", "ERROR:", "NOTICE:", "WARNING:", "INFO :"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    s
+}
+
+/// Reads the tail of an rclone log file (up to 16 KB) and extracts the latest error line.
+pub fn last_error_from_log_file(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(16 * 1024);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let txt = String::from_utf8_lossy(&buf);
+    extract_last_error_line(&txt)
+}
+
 /// Manages an unmodified official `rclone rcd` daemon and provides typed async access
 /// to cloud listings, byte-range streaming (for CFAPI FETCH_DATA), single-file upload, and bisync.
 pub struct RcloneBackend {
@@ -307,23 +364,26 @@ impl RcloneBackend {
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd.spawn()?;
+        let child = cmd.spawn()?;
         assign_child_to_job(&child);
-        let status = child.wait()?;
-        if status.success() {
+        let out = child.wait_with_output()?;
+        if out.status.success() {
             info!("Uploaded '{}' to '{}' cleanly.", remote_rel_path, remote_name);
             Ok(())
         } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let reason = extract_last_error_line(&stderr)
+                .unwrap_or_else(|| format!("exit {}", out.status));
             Err(anyhow!(
-                "rclone copyto failed for '{}' -> '{}' (exit {})",
+                "Upload failed for '{}' -> '{}': {}",
                 remote_rel_path,
                 remote_name,
-                status
+                reason
             ))
         }
     }
@@ -442,12 +502,14 @@ impl RcloneBackend {
             info!("Bisync [{}] succeeded for '{}'", remote_name, rel_folder);
             Ok(())
         } else {
-            warn!("Bisync [{}] exited with {} for '{}'", remote_name, status, rel_folder);
+            let detail = last_error_from_log_file(&log_file)
+                .unwrap_or_else(|| format!("exit {}", status));
+            warn!("Bisync [{}] failed for '{}': {}", remote_name, rel_folder, detail);
             Err(anyhow!(
-                "rclone bisync failed for '{}:{}' (exit {})",
+                "Bisync failed for '{}:{}': {}",
                 remote_name,
                 rel_folder,
-                status
+                detail
             ))
         }
     }

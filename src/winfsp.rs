@@ -62,23 +62,60 @@ pub fn is_winfsp_installed() -> bool {
 pub struct WinFspMount {
     rclone_cfg: RcloneConfig,
     mount_cfg: WinFspConfig,
+    log_path: std::path::PathBuf,
     child: Option<Child>,
 }
 
 impl WinFspMount {
     pub fn new(rclone_cfg: RcloneConfig, mount_cfg: WinFspConfig) -> Self {
+        let safe_remote = crate::config::sanitize_segment(&rclone_cfg.remote_name);
+        let log_path = crate::config::app_local_data_dir()
+            .join("logs")
+            .join(format!("mount_{}.log", safe_remote));
         Self {
             rclone_cfg,
             mount_cfg,
+            log_path,
             child: None,
+        }
+    }
+
+    pub fn remote_name(&self) -> &str {
+        &self.rclone_cfg.remote_name
+    }
+
+    pub fn drive_target(&self) -> &str {
+        &self.mount_cfg.drive_letter
+    }
+
+    /// Checks whether the spawned `rclone mount` child exited unexpectedly.
+    /// Returns `Some(human_readable_reason)` if it exited, or `None` if still running (or reused).
+    pub fn check_exited_error(&mut self) -> Option<String> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                let detail = crate::rclone_backend::last_error_from_log_file(&self.log_path)
+                    .unwrap_or_else(|| format!("mount process exited ({})", status));
+                Some(detail)
+            }
+            Ok(None) => None,
+            Err(_) => None,
         }
     }
 
     pub fn is_drive_mounted(&self) -> bool {
         #[cfg(windows)]
         {
-            let root = format!("{}\\", self.mount_cfg.drive_letter.trim_end_matches('\\'));
-            Path::new(&root).exists()
+            let trimmed = self.mount_cfg.drive_letter.trim();
+            if let Some(ch) = trimmed.chars().next() {
+                let up = ch.to_ascii_uppercase();
+                if ('A'..='Z').contains(&up) {
+                    let bit = 1u32 << ((up as u8) - b'A');
+                    return (crate::setup::logical_drives_bitmask() & bit) != 0;
+                }
+            }
+            false
         }
         #[cfg(target_os = "linux")]
         {
@@ -135,7 +172,9 @@ impl WinFspMount {
 
         let log_dir = crate::config::app_local_data_dir().join("logs");
         fs::create_dir_all(&log_dir)?;
-        let log_file = log_dir.join("mount.log").to_string_lossy().into_owned();
+        let log_file = self.log_path.to_string_lossy().into_owned();
+        // Truncate prior mount log so exit diagnostics always reflect the current launch attempt
+        let _ = fs::write(&self.log_path, "");
 
         let remote_spec = format!("{}:", self.rclone_cfg.remote_name);
 

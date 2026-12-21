@@ -27,8 +27,10 @@ pub fn spawn_ui_process(config_path: &str, open_about: bool) {
 #[cfg(windows)]
 mod imp {
 use super::spawn_ui_process;
-use crate::config::{PerformanceProfile, SyncMode, ThermalPolicy};
+use crate::config::{AppConfig, PerformanceProfile, SyncMode, ThermalPolicy};
+use crate::ipc::{persist_config_direct, EngineControlCmd, EngineControlSender};
 use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
@@ -98,22 +100,22 @@ const CMD_OPEN_CFAPI: usize = 1601;
 const CMD_OPEN_WINFSP: usize = 1602;
 const CMD_OPEN_OFFLINE: usize = 1603;
 const CMD_OPEN_CONFIG: usize = 1604;
+const CMD_RELOAD_ENGINES: usize = 1607;
 const CMD_OPEN_ABOUT: usize = 1605;
 const CMD_OPEN_WEBSITE: usize = 1606;
 const CMD_EXIT: usize = 1699;
 
 struct TrayContext {
-    cfapi_path: String,
-    winfsp_drive: String,
-    offline_root: String,
-    config_path: String,
+    cfg: Arc<Mutex<AppConfig>>,
+    cfg_path: PathBuf,
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
+    engine_tx: EngineControlSender,
     shutdown: Arc<AtomicBool>,
 }
 
 fn wake_gui_now(ctx: &TrayContext, open_about: bool) {
-    spawn_ui_process(&ctx.config_path, open_about);
+    spawn_ui_process(&ctx.cfg_path.to_string_lossy(), open_about);
 }
 
 static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
@@ -154,22 +156,20 @@ fn update_tooltip(hwnd: HWND, tip: &str) {
 }
 
 pub fn run_tray_thread(
-    cfapi_path: String,
-    winfsp_drive: String,
-    offline_root: String,
-    config_path: String,
+    cfg: Arc<Mutex<AppConfig>>,
+    cfg_path: PathBuf,
     state: Arc<Mutex<RuntimeState>>,
     cmd_tx: SyncCommandSender,
+    engine_tx: EngineControlSender,
     shutdown: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || unsafe {
         let _ = TRAY_CTX.set(TrayContext {
-            cfapi_path,
-            winfsp_drive,
-            offline_root,
-            config_path,
+            cfg,
+            cfg_path,
             state,
             cmd_tx,
+            engine_tx,
             shutdown,
         });
 
@@ -297,13 +297,16 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     if let Ok(sub_sync) = CreatePopupMenu() {
         let s_all = to_wide("Sync All Offline Folders Now");
-        let s_t0 = to_wide("Sync Tier 0 (Hot / Active) Now");
-        let s_t1 = to_wide("Sync Tier 1 Now");
-        let s_t2 = to_wide("Sync Tier 2 Now");
         let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_ALL, PCWSTR(s_all.as_ptr()));
-        let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_TIER0, PCWSTR(s_t0.as_ptr()));
-        let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_TIER1, PCWSTR(s_t1.as_ptr()));
-        let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_TIER2, PCWSTR(s_t2.as_ptr()));
+        if st.sync_mode == SyncMode::Smart {
+            let s_t0 = to_wide("Sync Tier 0 (Hot / Active) Now");
+            let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_TIER0, PCWSTR(s_t0.as_ptr()));
+        } else {
+            let s_t1 = to_wide("Sync Fixed Tier 1 Now");
+            let s_t2 = to_wide("Sync Fixed Tier 2 Now");
+            let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_TIER1, PCWSTR(s_t1.as_ptr()));
+            let _ = AppendMenuW(sub_sync, MF_STRING, CMD_SYNC_TIER2, PCWSTR(s_t2.as_ptr()));
+        }
         let lbl = to_wide("Sync Immediately");
         let _ = AppendMenuW(menu, MF_POPUP, sub_sync.0 as usize, PCWSTR(lbl.as_ptr()));
     }
@@ -383,9 +386,15 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+    let live_drive = ctx
+        .cfg
+        .lock()
+        .map(|c| c.winfsp.drive_letter.clone())
+        .unwrap_or_else(|_| "O:".into());
     let o1 = to_wide("Open CloudStream Folder (CFAPI)");
-    let o2 = to_wide("Open Virtual Drive (WinFsp O:)");
+    let o2 = to_wide(&format!("Open Virtual Drive (WinFsp {})", live_drive));
     let o3 = to_wide("Open Offline Folder");
+    let o_reload = to_wide("Restart Cloud Streaming Engines");
     let o4 = to_wide("Open Config (cloudstream.toml)");
     let o_about = to_wide("About CloudStream...");
     let o_web = to_wide("Project Website (GitHub)");
@@ -394,6 +403,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CFAPI, PCWSTR(o1.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_WINFSP, PCWSTR(o2.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_OFFLINE, PCWSTR(o3.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_ENGINES, PCWSTR(o_reload.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, PCWSTR(o4.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_ABOUT, PCWSTR(o_about.as_ptr()));
@@ -469,63 +479,91 @@ fn handle_menu_command(hwnd: HWND, cmd: usize) {
         CMD_MODE_SMART => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.sync_mode = SyncMode::Smart;
-                st.push_log("Switched to Smart Sync mode.");
+                st.push_log("Switched to Smart Sync mode (saved).");
                 update_tooltip(hwnd, &st.tooltip_text());
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_MODE_SCHEDULED => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.sync_mode = SyncMode::Scheduled;
-                st.push_log("Switched to Scheduled Sync mode.");
+                st.push_log("Switched to Scheduled Sync mode (saved).");
                 update_tooltip(hwnd, &st.tooltip_text());
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_PERF_QUIET => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.performance = PerformanceProfile::Quiet;
-                st.push_log("Performance set to Quiet (15 MB/s).");
+                st.push_log("Performance set to Quiet (15 MB/s, saved).");
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_PERF_NORMAL => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.performance = PerformanceProfile::Normal;
-                st.push_log("Performance set to Normal (40 MB/s).");
+                st.push_log("Performance set to Normal (40 MB/s, saved).");
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_PERF_FULL => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.performance = PerformanceProfile::FullSpeed;
-                st.push_log("Performance set to Full Speed.");
+                st.push_log("Performance set to Full Speed (saved).");
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_THERM_CONSERVATIVE => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Conservative;
-                st.push_log("Thermal Guard set to Conservative.");
+                st.push_log("Thermal Guard set to Conservative (saved).");
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_THERM_BALANCED => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Balanced;
-                st.push_log("Thermal Guard set to Balanced.");
+                st.push_log("Thermal Guard set to Balanced (saved).");
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_THERM_RELAXED => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Relaxed;
-                st.push_log("Thermal Guard set to Relaxed.");
+                st.push_log("Thermal Guard set to Relaxed (saved).");
             }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
         }
         CMD_THERM_OFF => {
             if let Ok(mut st) = ctx.state.lock() {
                 st.thermal_policy = ThermalPolicy::Off;
-                st.push_log("Thermal Guard disabled.");
+                st.push_log("Thermal Guard disabled (saved).");
+            }
+            let _ = persist_config_direct(&ctx.cfg, &ctx.cfg_path, &ctx.state);
+        }
+        CMD_OPEN_CFAPI => {
+            if let Ok(c) = ctx.cfg.lock() {
+                open_path_in_shell(&c.cfapi.sync_root_path);
             }
         }
-        CMD_OPEN_CFAPI => open_path_in_shell(&ctx.cfapi_path),
-        CMD_OPEN_WINFSP => open_path_in_shell(&format!("{}\\", ctx.winfsp_drive.trim_end_matches('\\'))),
-        CMD_OPEN_OFFLINE => open_path_in_shell(&ctx.offline_root),
-        CMD_OPEN_CONFIG => open_path_in_shell(&ctx.config_path),
+        CMD_OPEN_WINFSP => {
+            if let Ok(c) = ctx.cfg.lock() {
+                let drv = format!("{}\\", c.winfsp.drive_letter.trim_end_matches('\\'));
+                open_path_in_shell(&drv);
+            }
+        }
+        CMD_OPEN_OFFLINE => {
+            if let Ok(c) = ctx.cfg.lock() {
+                open_path_in_shell(&c.bisync.offline_root);
+            }
+        }
+        CMD_RELOAD_ENGINES => {
+            let _ = ctx.engine_tx.send(EngineControlCmd::Reload);
+            if let Ok(mut st) = ctx.state.lock() {
+                st.push_log("Restarting cloud streaming engines from tray...");
+            }
+        }
+        CMD_OPEN_CONFIG => open_path_in_shell(&ctx.cfg_path.to_string_lossy()),
         CMD_OPEN_ABOUT => {
             wake_gui_now(ctx, true);
         }
@@ -545,8 +583,10 @@ pub use imp::{notify_existing_instance_to_show, open_path_in_shell, run_tray_thr
 #[cfg(target_os = "linux")]
 mod imp {
     use super::spawn_ui_process;
-    use crate::config::{PerformanceProfile, SyncMode, ThermalPolicy};
+    use crate::config::{AppConfig, PerformanceProfile, SyncMode, ThermalPolicy};
+    use crate::ipc::{persist_config_direct, EngineControlCmd, EngineControlSender};
     use crate::scheduler::{RuntimeState, SyncCommand, SyncCommandSender};
+    use std::path::PathBuf;
     use ksni::blocking::TrayMethods;
     use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
     use ksni::{Icon, MenuItem, ToolTip, Tray};
@@ -585,18 +625,18 @@ mod imp {
     }
 
     struct LinuxTray {
-        mount_path: String,
-        offline_root: String,
-        config_path: String,
+        cfg: Arc<Mutex<AppConfig>>,
+        cfg_path: PathBuf,
         state: Arc<Mutex<RuntimeState>>,
         cmd_tx: SyncCommandSender,
+        engine_tx: EngineControlSender,
         shutdown: Arc<AtomicBool>,
         icon: Vec<Icon>,
     }
 
     impl LinuxTray {
         fn wake_gui(&self, about: bool) {
-            spawn_ui_process(&self.config_path, about);
+            spawn_ui_process(&self.cfg_path.to_string_lossy(), about);
         }
     }
 
@@ -748,6 +788,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.sync_mode = SyncMode::Smart;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -759,6 +800,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.sync_mode = SyncMode::Scheduled;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -777,6 +819,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.performance = PerformanceProfile::Quiet;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -788,6 +831,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.performance = PerformanceProfile::Normal;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -799,6 +843,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.performance = PerformanceProfile::FullSpeed;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -824,6 +869,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.thermal_policy = ThermalPolicy::Conservative;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -835,6 +881,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.thermal_policy = ThermalPolicy::Balanced;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -846,6 +893,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.thermal_policy = ThermalPolicy::Relaxed;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -857,6 +905,7 @@ mod imp {
                                 if let Ok(mut s) = this.state.lock() {
                                     s.thermal_policy = ThermalPolicy::Off;
                                 }
+                                let _ = persist_config_direct(&this.cfg, &this.cfg_path, &this.state);
                             }),
                             ..Default::default()
                         }
@@ -868,19 +917,35 @@ mod imp {
                 MenuItem::Separator,
                 StandardItem {
                     label: "Open Cloud Mount (FUSE3)".into(),
-                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.mount_path)),
+                    activate: Box::new(|this: &mut Self| {
+                        if let Ok(c) = this.cfg.lock() {
+                            open_path_in_shell(&c.winfsp.drive_letter);
+                        }
+                    }),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Open Offline Folder".into(),
-                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.offline_root)),
+                    activate: Box::new(|this: &mut Self| {
+                        if let Ok(c) = this.cfg.lock() {
+                            open_path_in_shell(&c.bisync.offline_root);
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Restart Cloud Streaming Engines".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        let _ = this.engine_tx.send(EngineControlCmd::Reload);
+                    }),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Open Config (cloudstream.toml)".into(),
-                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.config_path)),
+                    activate: Box::new(|this: &mut Self| open_path_in_shell(&this.cfg_path.to_string_lossy())),
                     ..Default::default()
                 }
                 .into(),
@@ -915,20 +980,19 @@ mod imp {
     }
 
     pub fn run_tray_thread(
-        _cfapi_path: String,
-        winfsp_drive: String,
-        offline_root: String,
-        config_path: String,
+        cfg: Arc<Mutex<AppConfig>>,
+        cfg_path: PathBuf,
         state: Arc<Mutex<RuntimeState>>,
         cmd_tx: SyncCommandSender,
+        engine_tx: EngineControlSender,
         shutdown: Arc<AtomicBool>,
     ) {
         let tray = LinuxTray {
-            mount_path: winfsp_drive,
-            offline_root,
-            config_path,
+            cfg,
+            cfg_path,
             state,
             cmd_tx,
+            engine_tx,
             shutdown: shutdown.clone(),
             icon: embedded_argb_icon(),
         };
@@ -955,7 +1019,10 @@ pub use imp::{notify_existing_instance_to_show, open_path_in_shell, run_tray_thr
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
+    use crate::config::AppConfig;
+    use crate::ipc::EngineControlSender;
     use crate::scheduler::{RuntimeState, SyncCommandSender};
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
@@ -977,12 +1044,11 @@ mod imp {
     }
 
     pub fn run_tray_thread(
-        _cfapi_path: String,
-        _winfsp_drive: String,
-        _offline_root: String,
-        _config_path: String,
+        _cfg: Arc<Mutex<AppConfig>>,
+        _cfg_path: PathBuf,
         _state: Arc<Mutex<RuntimeState>>,
         _cmd_tx: SyncCommandSender,
+        _engine_tx: EngineControlSender,
         _shutdown: Arc<AtomicBool>,
     ) {
         // GUI window is the primary interface on macOS/other Unix targets.

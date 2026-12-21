@@ -112,6 +112,8 @@ pub struct ProviderInfo {
     pub prefix: String,
     #[serde(rename = "Description")]
     pub description: String,
+    #[serde(rename = "Options", default)]
+    pub options: Vec<RcloneOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,10 +138,407 @@ pub struct RcloneOption {
     pub required: bool,
     #[serde(rename = "IsPassword", default)]
     pub is_password: bool,
+    #[serde(rename = "Advanced", default)]
+    pub advanced: bool,
     #[serde(rename = "Type", default)]
     pub opt_type: String,
     #[serde(rename = "Exclusive", default)]
     pub exclusive: bool,
+}
+
+/// Describes a clean inline form field shown before launching `rclone config create` or `Update Login`.
+#[derive(Debug, Clone)]
+pub struct LoginFieldSpec {
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    pub required: bool,
+    pub is_password: bool,
+    pub default_val: String,
+    pub choices: Vec<(String, String)>,
+}
+
+pub struct ProviderGuideLink {
+    pub label: &'static str,
+    pub url: &'static str,
+}
+
+pub struct ProviderCopySnippet {
+    pub button_label: &'static str,
+    pub value: &'static str,
+}
+
+pub struct ProviderGuide {
+    pub summary: &'static str,
+    pub steps: &'static [&'static str],
+    pub links: &'static [ProviderGuideLink],
+    pub snippets: &'static [ProviderCopySnippet],
+    pub user_guide_anchor: &'static str,
+}
+
+pub fn provider_uses_oauth(rclone_type: &str) -> bool {
+    matches!(
+        rclone_type.to_ascii_lowercase().as_str(),
+        "onedrive"
+            | "drive"
+            | "dropbox"
+            | "box"
+            | "pcloud"
+            | "yandex"
+            | "koofr"
+            | "jottacloud"
+            | "hidrive"
+            | "mailru"
+            | "putio"
+            | "premiumizeme"
+            | "sharefile"
+            | "sugarsync"
+            | "zoho"
+    )
+}
+
+pub fn friendly_wizard_option_title(opt_name: &str) -> String {
+    match opt_name {
+        "config_is_local" => "Sign in using this computer's web browser?".into(),
+        "config_token" => "Browser Authorization Token".into(),
+        "config_type" => "Choose Account / Drive Type".into(),
+        "config_driveid" => "Select Which Drive to Connect".into(),
+        "config_driveid_ok" => "Confirm Selected Drive?".into(),
+        "config_change_team_drive" => "Connect to a Google Shared Drive (Team Drive)?".into(),
+        "config_site_url" => "SharePoint Site URL".into(),
+        "config_fs_advanced" => "Edit Advanced Options? (Usually No)".into(),
+        "config_refresh_token" => "Refresh Existing Sign-In Token?".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+pub fn login_fields_for_provider(
+    rclone_type: &str,
+    catalog: &[ProviderInfo],
+) -> Vec<LoginFieldSpec> {
+    let t = rclone_type.to_ascii_lowercase();
+    let f = |k: &str, lbl: &str, hint: &str, req: bool, pwd: bool, def: &str| LoginFieldSpec {
+        key: k.into(),
+        label: lbl.into(),
+        hint: hint.into(),
+        required: req,
+        is_password: pwd,
+        default_val: def.into(),
+        choices: Vec::new(),
+    };
+    let fc = |k: &str, lbl: &str, hint: &str, req: bool, def: &str, choices: &[(&str, &str)]| LoginFieldSpec {
+        key: k.into(),
+        label: lbl.into(),
+        hint: hint.into(),
+        required: req,
+        is_password: false,
+        default_val: def.into(),
+        choices: choices.iter().map(|(v, h)| (v.to_string(), h.to_string())).collect(),
+    };
+
+    match t.as_str() {
+        "mega" => vec![
+            f("user", "MEGA Email *", "you@example.com", true, false, ""),
+            f("pass", "MEGA Password *", "Your MEGA account password", true, true, ""),
+            f("2fa", "2FA Code (optional)", "Only if 2FA is enabled on MEGA", false, false, ""),
+        ],
+        "webdav" => vec![
+            f(
+                "url",
+                "WebDAV URL *",
+                "e.g. https://cloud.example.com/remote.php/dav/files/USER/",
+                true,
+                false,
+                "",
+            ),
+            fc(
+                "vendor",
+                "Server Type",
+                "Pick your server software",
+                false,
+                "nextcloud",
+                &[
+                    ("nextcloud", "Nextcloud"),
+                    ("owncloud", "ownCloud"),
+                    ("sharepoint", "SharePoint Online"),
+                    ("sharepoint-ntlm", "SharePoint NTLM"),
+                    ("rclone", "rclone serve webdav"),
+                    ("other", "Other / Synology / Generic"),
+                ],
+            ),
+            f("user", "Username", "Account username or email", false, false, ""),
+            f("pass", "Password / App Password", "Use App Password if 2FA/SSO is enabled", false, true, ""),
+            f("bearer_token", "Bearer Token (optional)", "Only if server uses token auth", false, true, ""),
+        ],
+        "sftp" => vec![
+            f("host", "SSH Host / IP *", "e.g. 192.168.1.50 or myserver.com", true, false, ""),
+            f("port", "Port", "22", false, false, "22"),
+            f("user", "SSH Username *", "e.g. ubuntu or admin", true, false, ""),
+            f("pass", "SSH Password", "Leave blank if using Private Key", false, true, ""),
+            f("key_file", "Private Key Path (optional)", r"e.g. C:\Users\you\.ssh\id_ed25519", false, false, ""),
+        ],
+        "s3" => vec![
+            fc(
+                "provider",
+                "S3 Provider",
+                "Select your S3-compatible service",
+                false,
+                "Cloudflare",
+                &[
+                    ("Cloudflare", "Cloudflare R2"),
+                    ("AWS", "Amazon AWS S3"),
+                    ("Backblaze", "Backblaze B2 (S3 API)"),
+                    ("Wasabi", "Wasabi"),
+                    ("DigitalOcean", "DigitalOcean Spaces"),
+                    ("Minio", "MinIO / Self-Hosted"),
+                    ("Other", "Other S3 Compatible"),
+                ],
+            ),
+            f("access_key_id", "Access Key ID *", "Paste your Access Key ID", true, false, ""),
+            f("secret_access_key", "Secret Access Key *", "Paste your Secret Access Key", true, true, ""),
+            f("region", "Region", "auto (for R2) or us-east-1", false, false, "auto"),
+            f("endpoint", "Endpoint URL", "Required for R2 / MinIO / Wasabi", false, false, ""),
+        ],
+        "b2" => vec![
+            f("account", "Account ID or App Key ID *", "From Backblaze App Keys page", true, false, ""),
+            f("key", "Application Key *", "Secret key shown once on creation", true, true, ""),
+        ],
+        "smb" => vec![
+            f("host", "SMB Server / NAS IP *", "e.g. 192.168.1.10 or mynas.local", true, false, ""),
+            f("user", "Username", "NAS / Windows share user", false, false, ""),
+            f("pass", "Password", "Share password", false, true, ""),
+            f("port", "Port", "445", false, false, "445"),
+            f("domain", "Domain / Workgroup", "WORKGROUP", false, false, "WORKGROUP"),
+        ],
+        "ftp" => vec![
+            f("host", "FTP Host *", "e.g. ftp.example.com", true, false, ""),
+            f("port", "Port", "21", false, false, "21"),
+            f("user", "Username", "FTP username", false, false, ""),
+            f("pass", "Password", "FTP password", false, true, ""),
+            fc(
+                "explicit_tls",
+                "Require Explicit FTPS?",
+                "Use true if server supports TLS",
+                false,
+                "false",
+                &[("false", "No (plain/default)"), ("true", "Yes (Explicit FTPS)")],
+            ),
+        ],
+        _ if provider_uses_oauth(&t) => Vec::new(),
+        _ => {
+            if let Some(info) = catalog.iter().find(|p| p.prefix.eq_ignore_ascii_case(&t)) {
+                info.options
+                    .iter()
+                    .filter(|o| !o.advanced && !o.name.eq_ignore_ascii_case("client_id") && !o.name.eq_ignore_ascii_case("client_secret"))
+                    .take(8)
+                    .map(|o| {
+                        let first_line = o.help.lines().next().unwrap_or("").trim();
+                        let choices = o
+                            .examples
+                            .as_ref()
+                            .map(|exs| {
+                                exs.iter()
+                                    .take(10)
+                                    .map(|e| (e.value.clone(), e.help.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        LoginFieldSpec {
+                            key: o.name.clone(),
+                            label: if o.required {
+                                format!("{} *", o.name.replace('_', " "))
+                            } else {
+                                o.name.replace('_', " ")
+                            },
+                            hint: first_line.chars().take(70).collect(),
+                            required: o.required,
+                            is_password: o.is_password,
+                            default_val: o.default_as_string(),
+                            choices,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+pub fn provider_setup_guide(rclone_type: &str) -> ProviderGuide {
+    match rclone_type.to_ascii_lowercase().as_str() {
+        "drive" => ProviderGuide {
+            summary: "Google is retiring rclone's shared Client ID in 2026–2027. Creating your own free personal Client ID takes ~3 minutes and prevents rate-limit errors.",
+            steps: &[
+                "1. Open Create Project (link below), name it 'CloudStream', and click Create.",
+                "2. Open Enable Google Drive API (link below) — make sure your new project is selected — and click Enable.",
+                "3. Open Google Auth Platform, click Get started, enter App Name 'CloudStream', your email, Audience 'External', and click Create.",
+                "4. Click Data Access > Add or remove scopes > scroll to Manually add scopes, click 'Copy Google Drive Scopes' below, paste, Add to table > Update > Save.",
+                "5. Click Audience > + Add users (add your Gmail). Then click Publish App so tokens do not expire every 7 days. (If greyed out, add any homepage/privacy URL under Branding first.)",
+                "6. Click Create OAuth Client (link below), choose Application type 'Desktop app', click Create, and copy the Client ID and Client Secret.",
+                "7. Paste them into the Optional Client ID section above and click Sign In. If Google warns 'App not verified', click Advanced > Go to CloudStream (unsafe) — this is your own private app.",
+            ],
+            links: &[
+                ProviderGuideLink {
+                    label: "1. Create Project ↗",
+                    url: "https://console.cloud.google.com/projectcreate",
+                },
+                ProviderGuideLink {
+                    label: "2. Enable Drive API ↗",
+                    url: "https://console.cloud.google.com/apis/library/drive.googleapis.com",
+                },
+                ProviderGuideLink {
+                    label: "3. Auth Platform ↗",
+                    url: "https://console.cloud.google.com/auth/overview",
+                },
+                ProviderGuideLink {
+                    label: "6. Create OAuth Client ↗",
+                    url: "https://console.cloud.google.com/auth/clients/create",
+                },
+            ],
+            snippets: &[ProviderCopySnippet {
+                button_label: "Copy Google Drive Scopes",
+                value: "https://www.googleapis.com/auth/docs,https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/drive.metadata.readonly",
+            }],
+            user_guide_anchor: "#google-drive-quick-sign-in--3-minute-personal-client-id",
+        },
+        "onedrive" => ProviderGuide {
+            summary: "Works immediately with 1-click browser sign-in for Personal, Work / School, and SharePoint. Creating your own Azure App ID is optional (only if you see throttling).",
+            steps: &[
+                "1. Normally leave Client ID & Secret blank and click 'Sign In & Connect'.",
+                "2. In the step prompt, choose 'Yes' to sign in using your browser, then pick Personal or Business/SharePoint drive.",
+                "3. Optional Custom App ID: open Azure App Registrations > New registration, set Redirect URI type 'Web' to http://localhost:53682/ (copy button below).",
+                "4. Under Certificates & secrets create a Client Secret (copy Value, not Secret ID), and under API permissions add delegated Microsoft Graph permissions: Files.ReadWrite.All, offline_access, User.Read, Sites.Read.All.",
+            ],
+            links: &[ProviderGuideLink {
+                label: "Azure App Registrations ↗",
+                url: "https://portal.azure.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/RegisteredApps",
+            }],
+            snippets: &[ProviderCopySnippet {
+                button_label: "Copy Redirect URI",
+                value: "http://localhost:53682/",
+            }],
+            user_guide_anchor: "#microsoft-onedrive--sharepoint",
+        },
+        "mega" => ProviderGuide {
+            summary: "Direct email & password login (no browser OAuth). CloudStream obscures your password inside rclone.conf and verifies login before mounting.",
+            steps: &[
+                "1. Brand-new MEGA account? Sign in at mega.nz in a browser once first so MEGA generates your encryption keys.",
+                "2. Enter your exact MEGA email and password above (add 6-digit 2FA code only if 2FA is active on your account).",
+                "3. Click 'Connect MEGA'. CloudStream checks login right away before creating your virtual drive.",
+                "4. Tip: If rclone reports 'Object not found' on a valid login, verify the account opens cleanly at mega.nz.",
+            ],
+            links: &[ProviderGuideLink {
+                label: "MEGA Web Login ↗",
+                url: "https://mega.nz/login",
+            }],
+            snippets: &[],
+            user_guide_anchor: "#mega-email--password--2fa",
+        },
+        "dropbox" => ProviderGuide {
+            summary: "1-click browser sign-in works out of the box. Optional: create your own Dropbox App Key if you want dedicated API rate limits.",
+            steps: &[
+                "1. Normally leave App Key & Secret blank and click 'Sign In & Connect Dropbox'.",
+                "2. Optional custom App Key: open Dropbox App Console > Create App > Scoped access > Full Dropbox.",
+                "3. Permissions tab: enable account_info.read, files.metadata.write, files.content.write, files.content.read, sharing.write, then click Submit.",
+                "4. Settings tab: add Redirect URI http://localhost:53682/ and copy App key (Client ID) + App secret.",
+            ],
+            links: &[ProviderGuideLink {
+                label: "Dropbox App Console ↗",
+                url: "https://www.dropbox.com/developers/apps",
+            }],
+            snippets: &[ProviderCopySnippet {
+                button_label: "Copy Redirect URI",
+                value: "http://localhost:53682/",
+            }],
+            user_guide_anchor: "#dropbox-box--pcloud",
+        },
+        "box" | "pcloud" => ProviderGuide {
+            summary: "1-click browser sign-in works immediately with no developer keys required.",
+            steps: &[
+                "1. Pick a nickname and click 'Sign In & Connect' above.",
+                "2. Approve access in the browser tab that opens, then return to CloudStream.",
+            ],
+            links: &[],
+            snippets: &[],
+            user_guide_anchor: "#dropbox-box--pcloud",
+        },
+        "webdav" => ProviderGuide {
+            summary: "Connect Nextcloud, ownCloud, Synology, Fastmail, or any WebDAV server using its WebDAV URL and an App Password.",
+            steps: &[
+                "1. In Nextcloud/ownCloud web UI, open Files > Settings (bottom-left) and copy the WebDAV URL (usually ends with /remote.php/dav/files/USERNAME/).",
+                "2. If your server uses 2FA or SSO, create an App Password under Settings > Security > Devices & sessions and paste that as Password.",
+                "3. Choose your Server Type above and click Connect.",
+            ],
+            links: &[ProviderGuideLink {
+                label: "rclone WebDAV Notes ↗",
+                url: "https://rclone.org/webdav/#nextcloud",
+            }],
+            snippets: &[],
+            user_guide_anchor: "#nextcloud-owncloud--webdav",
+        },
+        "s3" => ProviderGuide {
+            summary: "Connect Cloudflare R2, AWS S3, Backblaze B2 (S3 API), Wasabi, DigitalOcean Spaces, or MinIO using API Access Keys.",
+            steps: &[
+                "1. Cloudflare R2: Open Dashboard > R2 > Manage R2 API Tokens > Create API Token (Object Read & Write). Set Region to 'auto' and Endpoint to https://<ACCOUNT_ID>.r2.cloudflarestorage.com.",
+                "2. AWS S3: Open IAM > Users > Security credentials > Create access key. Leave Endpoint blank and set Region (e.g. us-east-1).",
+                "3. Paste Access Key ID & Secret Access Key above and click Connect.",
+            ],
+            links: &[
+                ProviderGuideLink {
+                    label: "Cloudflare R2 ↗",
+                    url: "https://dash.cloudflare.com/",
+                },
+                ProviderGuideLink {
+                    label: "AWS IAM Keys ↗",
+                    url: "https://console.aws.amazon.com/iam/",
+                },
+            ],
+            snippets: &[ProviderCopySnippet {
+                button_label: "Copy R2 Endpoint Template",
+                value: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com",
+            }],
+            user_guide_anchor: "#cloudflare-r2-aws-s3-backblaze-b2--minio",
+        },
+        "b2" => ProviderGuide {
+            summary: "Connect Backblaze B2 using an Application Key (recommended over the Master Key).",
+            steps: &[
+                "1. Open Backblaze App Keys page (link below) and click 'Add a New Application Key'.",
+                "2. Copy 'keyID' into Account ID / App Key ID and 'applicationKey' into Application Key immediately (shown once).",
+                "3. Click Connect to verify bucket access.",
+            ],
+            links: &[ProviderGuideLink {
+                label: "Backblaze App Keys ↗",
+                url: "https://secure.backblaze.com/app_keys.htm",
+            }],
+            snippets: &[],
+            user_guide_anchor: "#cloudflare-r2-aws-s3-backblaze-b2--minio",
+        },
+        "sftp" | "smb" => ProviderGuide {
+            summary: "Connect a home NAS, VPS, Raspberry Pi, or LAN file share directly using host/IP and credentials.",
+            steps: &[
+                "1. Enter the server IP or hostname (e.g. 192.168.1.50 or nas.local) and username.",
+                "2. Enter your password — or for SFTP key authentication, leave Password blank and provide your private key path.",
+                "3. Click Connect. CloudStream tests folder listing before mounting the virtual drive.",
+            ],
+            links: &[],
+            snippets: &[],
+            user_guide_anchor: "#home-nas--vps-via-sftp-ssh--smb",
+        },
+        _ => ProviderGuide {
+            summary: "Fill in the required fields above (or click Sign In if this provider uses browser OAuth). CloudStream verifies login before mounting.",
+            steps: &[
+                "1. Fill in any fields marked with * above.",
+                "2. Click Connect. If browser sign-in is required, follow the prompts shown here.",
+            ],
+            links: &[ProviderGuideLink {
+                label: "rclone Docs ↗",
+                url: "https://rclone.org/docs/",
+            }],
+            snippets: &[],
+            user_guide_anchor: "#step-by-step-provider-setup-guides",
+        },
+    }
 }
 
 impl RcloneOption {
@@ -195,15 +594,21 @@ pub fn friendly_provider_name(rclone_type: &str) -> String {
     }
 }
 
+/// Returns the Win32 `GetLogicalDrives()` bitmask in nanoseconds with zero filesystem or WinFsp I/O.
+#[cfg(windows)]
+pub fn logical_drives_bitmask() -> u32 {
+    unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
 pub fn available_windows_drive_letters() -> Vec<String> {
     #[cfg(windows)]
     {
+        let mask = logical_drives_bitmask();
         let mut free = Vec::new();
         for ch in b'D'..=b'Z' {
-            let letter = ch as char;
-            let root = format!("{}:\\", letter);
-            if !Path::new(&root).exists() {
-                free.push(format!("{}:", letter));
+            let bit = 1u32 << (ch - b'A');
+            if (mask & bit) == 0 {
+                free.push(format!("{}:", ch as char));
             }
         }
         free
@@ -849,55 +1254,149 @@ fn format_bytes_human(bytes: f64) -> String {
     }
 }
 
-/// Tests connectivity to a remote and returns a human-readable quota/status summary.
+/// Verifies authentication & connectivity with short timeouts so failed logins are caught before mounting.
 pub fn test_remote_quota(bin: &str, config_path: &str, remote_name: &str) -> Result<String> {
-    let spec = format!("{}:", remote_name);
-    let out = new_rclone_cmd(bin, config_path)
-        .args(["about", &spec, "--json"])
+    let spec = format!("{}:", remote_name.trim_end_matches(':'));
+    let lsf = new_rclone_cmd(bin, config_path)
+        .args([
+            "lsf",
+            &spec,
+            "--max-depth",
+            "1",
+            "--contimeout",
+            "10s",
+            "--timeout",
+            "18s",
+            "--retries",
+            "1",
+        ])
         .output()
-        .context("Failed to run rclone about")?;
-    if out.status.success() {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-            let used = val["used"].as_f64();
-            let total = val["total"].as_f64();
-            let free = val["free"].as_f64();
-            if let (Some(u), Some(t)) = (used, total) {
-                if t > 0.0 {
-                    let pct = (u / t * 100.0).clamp(0.0, 100.0);
-                    return Ok(format!(
-                        "Connected · {} / {} used ({:.0}%)",
-                        format_bytes_human(u),
-                        format_bytes_human(t),
-                        pct
-                    ));
+        .context("Failed to run rclone lsf")?;
+    if !lsf.status.success() {
+        let stderr = String::from_utf8_lossy(&lsf.stderr);
+        let reason = crate::rclone_backend::extract_last_error_line(&stderr)
+            .unwrap_or_else(|| "Authentication or connection failed".into());
+        return Err(anyhow!("{}", reason));
+    }
+    let count = String::from_utf8_lossy(&lsf.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+
+    // Try quota lookup quickly; ignore if provider doesn't support `about`
+    if let Ok(out) = new_rclone_cmd(bin, config_path)
+        .args([
+            "about",
+            &spec,
+            "--json",
+            "--contimeout",
+            "6s",
+            "--timeout",
+            "8s",
+            "--retries",
+            "1",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                let used = val["used"].as_f64();
+                let total = val["total"].as_f64();
+                let free = val["free"].as_f64();
+                if let (Some(u), Some(t)) = (used, total) {
+                    if t > 0.0 {
+                        let pct = (u / t * 100.0).clamp(0.0, 100.0);
+                        return Ok(format!(
+                            "Connected · {} / {} used ({:.0}%)",
+                            format_bytes_human(u),
+                            format_bytes_human(t),
+                            pct
+                        ));
+                    }
+                }
+                if let Some(f) = free {
+                    return Ok(format!("Connected · {} free", format_bytes_human(f)));
+                }
+                if let Some(u) = used {
+                    return Ok(format!("Connected · {} used", format_bytes_human(u)));
                 }
             }
-            if let Some(f) = free {
-                return Ok(format!("Connected · {} free", format_bytes_human(f)));
-            }
-            if let Some(u) = used {
-                return Ok(format!("Connected · {} used", format_bytes_human(u)));
-            }
-            return Ok("Connected (quota supported)".into());
         }
     }
 
-    // Fallback for remotes that do not support `rclone about` (e.g. S3 buckets, SFTP)
-    let lsf = new_rclone_cmd(bin, config_path)
-        .args(["lsf", &spec, "--max-depth", "1"])
-        .output()
-        .context("Failed to run rclone lsf")?;
-    if lsf.status.success() {
-        let count = String::from_utf8_lossy(&lsf.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .count();
-        Ok(format!("Connected · {} top-level item{}", count, if count == 1 { "" } else { "s" }))
+    Ok(format!(
+        "Connected · {} top-level item{}",
+        count,
+        if count == 1 { "" } else { "s" }
+    ))
+}
+
+/// Lists subdirectories at `remote:subpath` for the GUI Cloud Folder Browser.
+pub fn list_remote_dirs(
+    bin: &str,
+    config_path: &str,
+    remote_name: &str,
+    subpath: &str,
+) -> Result<Vec<String>> {
+    let clean_sub = subpath.trim().replace('\\', "/").trim_matches('/').to_string();
+    let spec = if clean_sub.is_empty() {
+        format!("{}:", remote_name.trim_end_matches(':'))
     } else {
-        let err = String::from_utf8_lossy(&lsf.stderr);
-        let first_line = err.lines().next().unwrap_or("Connection failed").trim();
-        Err(anyhow!("{}", first_line))
+        format!("{}:{}", remote_name.trim_end_matches(':'), clean_sub)
+    };
+    let out = new_rclone_cmd(bin, config_path)
+        .args([
+            "lsf",
+            &spec,
+            "--dirs-only",
+            "--contimeout",
+            "10s",
+            "--timeout",
+            "15s",
+            "--retries",
+            "1",
+        ])
+        .output()
+        .context("Failed to browse remote folders")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = crate::rclone_backend::extract_last_error_line(&stderr)
+            .unwrap_or_else(|| "Could not list cloud folders".into());
+        return Err(anyhow!("{}", reason));
     }
+    let mut dirs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().trim_end_matches('/').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    dirs.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    Ok(dirs)
+}
+
+/// Updates credentials on an existing non-OAuth remote (obscuring password fields via `--obscure`)
+/// and verifies authentication immediately before returning.
+pub fn update_remote_login(
+    bin: &str,
+    config_path: &str,
+    remote_name: &str,
+    params: &BTreeMap<String, String>,
+) -> Result<String> {
+    let mut cmd = new_rclone_cmd(bin, config_path);
+    cmd.args(["config", "update", remote_name, "--non-interactive", "--obscure"]);
+    for (k, v) in params {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            cmd.arg(format!("{}={}", k.trim(), trimmed));
+        }
+    }
+    let out = cmd.output().context("Failed to update remote login")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = crate::rclone_backend::extract_last_error_line(&stderr)
+            .unwrap_or_else(|| format!("exit {}", out.status));
+        return Err(anyhow!("Could not update login: {}", reason));
+    }
+    test_remote_quota(bin, config_path, remote_name)
 }
 
 fn is_secret_key(key: &str) -> bool {
@@ -1049,12 +1548,14 @@ fn parse_wizard_output(out: std::process::Output) -> Result<WizardPrompt> {
     })
 }
 
-/// Starts a new remote setup using rclone's official `--non-interactive` JSON state machine.
+/// Starts a new remote setup using rclone's official `--non-interactive` JSON state machine,
+/// passing any pre-collected login/client-id parameters with `--obscure`.
 pub fn wizard_start_create(
     bin: &str,
     config_path: &str,
     remote_name: &str,
     provider_type: &str,
+    params: &BTreeMap<String, String>,
     cancel_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<WizardPrompt> {
     ensure_rclone_conf(config_path);
@@ -1066,8 +1567,19 @@ pub fn wizard_start_create(
         "create",
         remote_name,
         provider_type,
-        "--non-interactive",
     ]);
+    let mut has_params = false;
+    for (k, v) in params {
+        let val = v.trim();
+        if !val.is_empty() {
+            cmd.arg(format!("{}={}", k.trim(), val));
+            has_params = true;
+        }
+    }
+    if has_params {
+        cmd.arg("--obscure");
+    }
+    cmd.arg("--non-interactive");
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
     parse_wizard_output(out)
 }

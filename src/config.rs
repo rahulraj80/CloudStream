@@ -538,11 +538,20 @@ impl AppConfig {
             )
         };
 
+        // Avoid inventing a ghost "onedrive" remote or non-existent sample folders on brand-new installs.
+        let has_existing_onedrive = fs::read_to_string(&rclone_conf)
+            .map(|t| t.lines().any(|l| l.trim().eq_ignore_ascii_case("[onedrive]")))
+            .unwrap_or(false);
+
         let mut cfg = Self {
             rclone: RcloneConfig {
                 binary_path: rclone_bin,
                 config_path: rclone_conf,
-                remote_name: "onedrive".to_string(),
+                remote_name: if has_existing_onedrive {
+                    "onedrive".to_string()
+                } else {
+                    String::new()
+                },
                 rcd_port: 55721,
             },
             cfapi: CfApiConfig {
@@ -599,12 +608,12 @@ impl AppConfig {
                     BisyncTier {
                         name: "tier1".into(),
                         interval_minutes: 30,
-                        folders: vec!["Documents/Active".into(), "Notes".into()],
+                        folders: Vec::new(),
                     },
                     BisyncTier {
                         name: "tier2".into(),
                         interval_minutes: 120,
-                        folders: vec!["Documents/Archive".into()],
+                        folders: Vec::new(),
                     },
                 ],
             },
