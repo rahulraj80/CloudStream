@@ -57,6 +57,119 @@ pub fn is_winfsp_installed() -> bool {
     }
 }
 
+/// Detects the installed virtual filesystem mount driver version (best-effort, zero network I/O).
+pub fn detect_mount_driver_version() -> Option<String> {
+    #[cfg(windows)]
+    {
+        for dll in [
+            r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
+            r"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
+        ] {
+            let p = Path::new(dll);
+            if !p.exists() {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(p) {
+                const SIG: [u8; 8] = [0xBD, 0x04, 0xEF, 0xFE, 0x00, 0x00, 0x01, 0x00];
+                if let Some(idx) = bytes.windows(SIG.len()).position(|w| w == SIG) {
+                    if idx + 16 <= bytes.len() {
+                        let ms = u32::from_le_bytes([
+                            bytes[idx + 8],
+                            bytes[idx + 9],
+                            bytes[idx + 10],
+                            bytes[idx + 11],
+                        ]);
+                        let ls = u32::from_le_bytes([
+                            bytes[idx + 12],
+                            bytes[idx + 13],
+                            bytes[idx + 14],
+                            bytes[idx + 15],
+                        ]);
+                        let major = ms >> 16;
+                        let minor = ms & 0xFFFF;
+                        let build = ls >> 16;
+                        let rev = ls & 0xFFFF;
+                        if major > 0 {
+                            if rev > 0 {
+                                return Some(format!("v{}.{}.{}.{}", major, minor, build, rev));
+                            } else if build > 0 {
+                                return Some(format!("v{}.{}.{}", major, minor, build));
+                            } else {
+                                return Some(format!("v{}.{}", major, minor));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: fsptool-x64.exe ver
+        for tool in [
+            r"C:\Program Files (x86)\WinFsp\bin\fsptool-x64.exe",
+            r"C:\Program Files\WinFsp\bin\fsptool-x64.exe",
+        ] {
+            if !Path::new(tool).exists() {
+                continue;
+            }
+            if let Ok(out) = Command::new(tool)
+                .arg("ver")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    if let Some(first) = txt.split_whitespace().next() {
+                        let v = first.trim_start_matches('v').trim_start_matches('V');
+                        if !v.is_empty() && v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                            return Some(format!("v{}", v));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for bin in [
+            "/usr/bin/fusermount3",
+            "/bin/fusermount3",
+            "/usr/bin/fusermount",
+            "fusermount3",
+            "fusermount",
+        ] {
+            if let Ok(out) = Command::new(bin)
+                .arg("-V")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let ver = crate::setup::normalize_version_tag(&txt);
+                    if ver.starts_with('v') && ver.len() > 1 {
+                        return Some(ver);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/Library/Filesystems/macfuse.fs").exists() {
+            Some("macFUSE".into())
+        } else {
+            Some("Built-in NFS".into())
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Manages a virtual cloud mount (`O:` via WinFsp on Windows, `~/CloudStream` via FUSE3 on Linux,
 /// or `rclone nfsmount`/macFUSE on macOS) backed by unmodified `rclone`.
 pub struct WinFspMount {

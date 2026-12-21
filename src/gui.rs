@@ -189,9 +189,10 @@ enum SetupBgEvent {
         remotes: Vec<DetectedRemote>,
         startup_enabled: bool,
     },
-    RcloneInstalled(Result<(PathBuf, String), String>),
-    MountDriverInstalled(Result<String, String>),
+    RcloneInstalled(Result<setup::UpdateOutcome<(PathBuf, String)>, String>),
+    MountDriverInstalled(Result<setup::UpdateOutcome<String>, String>),
     ThermalHelperInstalled(Result<String, String>),
+    AppUpdateChecked(Result<(String, String, bool), String>),
     TestRemoteDone { name: String, result: Result<String, String> },
     ProvidersLoaded(Result<Vec<ProviderInfo>, String>),
     EditOptionsLoaded { name: String, result: Result<BTreeMap<String, String>, String> },
@@ -228,6 +229,10 @@ struct SetupUiState {
     updating_login_values: BTreeMap<String, String>,
     updating_login_show_pw: bool,
     confirm_delete_remote: Option<String>,
+    confirm_reinstall_rclone: Option<String>,
+    confirm_reinstall_driver: Option<String>,
+    confirm_reinstall_helper: Option<String>,
+    app_update_status: Option<(bool, String, String)>,
     bg_rx: Option<Receiver<SetupBgEvent>>,
     bg_busy_label: Option<String>,
     bg_cancel_pid: Arc<Mutex<Option<u32>>>,
@@ -526,7 +531,9 @@ pub fn launch_gui(
             rclone_version: "rclone v1.73.5".into(),
             mount_engine_name: "WinFsp".into(),
             mount_driver_installed: true,
+            mount_driver_version: "v2.2.26323".into(),
             thermal_helper_active: true,
+            thermal_helper_version: format!("v{}", env!("CARGO_PKG_VERSION")),
             available_drive_letters: vec!["M:".into(), "N:".into(), "P:".into(), "Q:".into()],
         }
     } else {
@@ -536,7 +543,9 @@ pub fn launch_gui(
             rclone_version: "Checking...".into(),
             mount_engine_name: winfsp::mount_engine_name().to_string(),
             mount_driver_installed: winfsp::is_winfsp_installed(),
+            mount_driver_version: String::new(),
             thermal_helper_active: false,
+            thermal_helper_version: String::new(),
             available_drive_letters: setup::available_windows_drive_letters(),
         }
     };
@@ -688,6 +697,10 @@ pub fn launch_gui(
                     updating_login_values: BTreeMap::new(),
                     updating_login_show_pw: false,
                     confirm_delete_remote: None,
+                    confirm_reinstall_rclone: None,
+                    confirm_reinstall_driver: None,
+                    confirm_reinstall_helper: None,
+                    app_update_status: None,
                     bg_rx: None,
                     bg_busy_label: None,
                     bg_cancel_pid: Arc::new(Mutex::new(None)),
@@ -1756,14 +1769,19 @@ impl CloudStreamGui {
         }
     }
 
-    fn rollback_new_stub_if_needed(&mut self) {
+    fn rollback_new_stub_if_needed(&mut self, preserve_if_token_saved: bool) -> bool {
         if self.setup_ui.wizard_created_new_stub && !self.setup_ui.wizard_remote_name.trim().is_empty() {
             let bin = self.setup_ui.prereq.rclone_path.clone();
             let conf = self.snap.config.rclone.config_path.clone();
             let rem = self.setup_ui.wizard_remote_name.clone();
+            if preserve_if_token_saved && setup::remote_has_oauth_token(&bin, &conf, &rem) {
+                self.setup_ui.wizard_created_new_stub = false;
+                return true;
+            }
             let _ = setup::delete_remote(&bin, &conf, &rem);
             self.setup_ui.wizard_created_new_stub = false;
         }
+        false
     }
 
     fn poll_setup_events(&mut self) {
@@ -1826,7 +1844,18 @@ impl CloudStreamGui {
                     self.setup_ui.bg_busy_label = None;
                     clear_rx = true;
                     match res {
-                        Ok((path, ver)) => {
+                        Ok(setup::UpdateOutcome::AlreadyUpToDate { installed_ver, .. }) => {
+                            self.setup_ui.confirm_reinstall_rclone = Some(installed_ver.clone());
+                            self.set_toast(
+                                ToastKind::Info,
+                                format!(
+                                    "rclone {} is already the latest version. Confirm below only if you want to reinstall.",
+                                    installed_ver
+                                ),
+                            );
+                        }
+                        Ok(setup::UpdateOutcome::Updated((path, ver))) => {
+                            self.setup_ui.confirm_reinstall_rclone = None;
                             let p_str = path.to_string_lossy().into_owned();
                             self.rclone_version = ver.clone();
                             self.setup_ui.prereq.rclone_installed = true;
@@ -1851,10 +1880,24 @@ impl CloudStreamGui {
                     self.setup_ui.bg_busy_label = None;
                     clear_rx = true;
                     match res {
-                        Ok(msg) => {
+                        Ok(setup::UpdateOutcome::AlreadyUpToDate { installed_ver, .. }) => {
+                            self.setup_ui.confirm_reinstall_driver = Some(installed_ver.clone());
+                            self.set_toast(
+                                ToastKind::Info,
+                                format!(
+                                    "{} {} is already on the latest version. Confirm below only if you want to reinstall.",
+                                    self.setup_ui.prereq.mount_engine_name, installed_ver
+                                ),
+                            );
+                        }
+                        Ok(setup::UpdateOutcome::Updated(msg)) => {
+                            self.setup_ui.confirm_reinstall_driver = None;
                             self.setup_ui.prereq.mount_driver_installed = winfsp::is_winfsp_installed();
+                            self.setup_ui.prereq.mount_driver_version =
+                                winfsp::detect_mount_driver_version().unwrap_or_default();
                             self.set_toast(ToastKind::Success, msg);
                             self.dispatch(UiAction::ReloadEngines, false);
+                            self.refresh_setup_discovery();
                         }
                         Err(e) => {
                             self.set_toast(ToastKind::Error, format!("Mount driver install failed: {}", e));
@@ -1863,14 +1906,41 @@ impl CloudStreamGui {
                 }
                 SetupBgEvent::ThermalHelperInstalled(res) => {
                     self.setup_ui.bg_busy_label = None;
+                    self.setup_ui.confirm_reinstall_helper = None;
                     clear_rx = true;
                     match res {
                         Ok(msg) => {
                             self.setup_ui.prereq.thermal_helper_active = setup::check_thermal_helper_active();
+                            self.setup_ui.prereq.thermal_helper_version =
+                                setup::probe_installed_thermal_helper_version()
+                                    .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
                             self.set_toast(ToastKind::Success, msg);
                         }
                         Err(e) => {
                             self.set_toast(ToastKind::Warning, format!("Thermal helper note: {}", e));
+                        }
+                    }
+                }
+                SetupBgEvent::AppUpdateChecked(res) => {
+                    self.setup_ui.bg_busy_label = None;
+                    clear_rx = true;
+                    match res {
+                        Ok((ver, url, up_to_date)) => {
+                            self.setup_ui.app_update_status = Some((up_to_date, ver.clone(), url));
+                            if up_to_date {
+                                self.set_toast(
+                                    ToastKind::Success,
+                                    format!("CloudStream {} is already the latest version.", ver),
+                                );
+                            } else {
+                                self.set_toast(
+                                    ToastKind::Info,
+                                    format!("Update available: CloudStream {} is ready to download.", ver),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.set_toast(ToastKind::Error, format!("Could not check updates: {}", e));
                         }
                     }
                 }
@@ -2018,7 +2088,7 @@ impl CloudStreamGui {
                             }
                         }
                         Err(e) => {
-                            self.rollback_new_stub_if_needed();
+                            self.rollback_new_stub_if_needed(false);
                             self.setup_ui.wizard_active = false;
                             self.setup_ui.wizard_prompt = None;
                             self.set_toast(ToastKind::Error, format!("Account setup failed (rolled back): {}", e));
@@ -2053,7 +2123,7 @@ impl CloudStreamGui {
                         }
                         Err(e) => {
                             // Roll back unauthenticated stub so it never gets auto-mounted!
-                            self.rollback_new_stub_if_needed();
+                            self.rollback_new_stub_if_needed(false);
                             self.setup_ui.wizard_active = false;
                             self.setup_ui.wizard_prompt = None;
                             self.setup_ui.wizard_answer.clear();
@@ -2239,12 +2309,20 @@ impl CloudStreamGui {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.setup_ui.wizard_active && ui.button("Cancel").clicked() {
                                 setup::cancel_active_wizard(&self.setup_ui.bg_cancel_pid);
-                                self.rollback_new_stub_if_needed();
+                                let preserved = self.rollback_new_stub_if_needed(true);
                                 self.setup_ui.bg_busy_label = None;
                                 self.setup_ui.bg_rx = None;
                                 self.setup_ui.wizard_active = false;
                                 self.setup_ui.wizard_prompt = None;
-                                self.set_toast(ToastKind::Warning, "Cancelled account setup (no broken stub saved).");
+                                if preserved {
+                                    self.refresh_setup_discovery();
+                                    self.set_toast(
+                                        ToastKind::Success,
+                                        "Sign-in already completed — saved account is available in Step 2.",
+                                    );
+                                } else {
+                                    self.set_toast(ToastKind::Warning, "Cancelled account setup (no broken stub saved).");
+                                }
                             }
                         });
                     });
@@ -2309,19 +2387,55 @@ impl CloudStreamGui {
                                     self.setup_ui.bg_rx = Some(rx);
                                     self.setup_ui.bg_busy_label = Some("Starting official rclone download...".into());
                                     std::thread::spawn(move || {
-                                        let res = setup::install_rclone_portable(|m| {
+                                        let res = setup::check_or_update_rclone("", true, |m| {
                                             let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
                                         })
                                         .map_err(|e| e.to_string());
                                         let _ = tx.send(SetupBgEvent::RcloneInstalled(res));
                                     });
                                 }
+                            } else if let Some(ver) = self.setup_ui.confirm_reinstall_rclone.clone() {
+                                ui.label(
+                                    RichText::new(format!("Already on latest ({}). Reinstall same version?", ver))
+                                        .size(11.0)
+                                        .color(p.accent_amber),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !is_busy,
+                                        egui::Button::new(
+                                            RichText::new(format!("Reinstall {}", ver))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(p.text_on_accent),
+                                        )
+                                        .fill(p.accent_amber),
+                                    )
+                                    .clicked()
+                                {
+                                    let cur_ver = self.setup_ui.prereq.rclone_version.clone();
+                                    self.setup_ui.confirm_reinstall_rclone = None;
+                                    let (tx, rx) = channel();
+                                    self.setup_ui.bg_rx = Some(rx);
+                                    self.setup_ui.bg_busy_label = Some(format!("Reinstalling rclone {}...", ver));
+                                    std::thread::spawn(move || {
+                                        let res = setup::check_or_update_rclone(&cur_ver, true, |m| {
+                                            let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
+                                        })
+                                        .map_err(|e| e.to_string());
+                                        let _ = tx.send(SetupBgEvent::RcloneInstalled(res));
+                                    });
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    self.setup_ui.confirm_reinstall_rclone = None;
+                                }
                             } else if ui.add_enabled(!is_busy, egui::Button::new("Update rclone").small()).clicked() {
+                                let cur_ver = self.setup_ui.prereq.rclone_version.clone();
                                 let (tx, rx) = channel();
                                 self.setup_ui.bg_rx = Some(rx);
-                                self.setup_ui.bg_busy_label = Some("Checking latest official rclone...".into());
+                                self.setup_ui.bg_busy_label = Some("Checking latest official rclone version...".into());
                                 std::thread::spawn(move || {
-                                    let res = setup::install_rclone_portable(|m| {
+                                    let res = setup::check_or_update_rclone(&cur_ver, false, |m| {
                                         let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
                                     })
                                     .map_err(|e| e.to_string());
@@ -2344,6 +2458,7 @@ impl CloudStreamGui {
                     .show(&mut cols[1], |ui| {
                         let eng = self.setup_ui.prereq.mount_engine_name.clone();
                         let ok = self.setup_ui.prereq.mount_driver_installed;
+                        let drv_ver = self.setup_ui.prereq.mount_driver_version.clone();
                         status_dot_label(
                             ui,
                             if ok { p.accent_emerald } else { p.accent_amber },
@@ -2354,16 +2469,24 @@ impl CloudStreamGui {
                         ui.add_space(4.0);
                         let desc = if cfg!(windows) {
                             if ok {
-                                "Virtual drives (O:, G:, ...) ready with zero indexing bloat."
+                                if !drv_ver.is_empty() {
+                                    format!("WinFsp {} — virtual drives (O:, G:, ...) ready.", drv_ver)
+                                } else {
+                                    "Virtual drives (O:, G:, ...) ready with zero indexing bloat.".into()
+                                }
                             } else {
-                                "Downloads official signed WinFsp MSI directly (no winget needed)."
+                                "Downloads official signed WinFsp MSI directly (no winget needed).".into()
                             }
                         } else if cfg!(target_os = "macos") {
-                            "Built-in macOS NFS mount works out of the box (no Homebrew needed)."
+                            "Built-in macOS NFS mount works out of the box (no Homebrew needed).".into()
                         } else if ok {
-                            "Kernel FUSE3 is available for rootless cloud mounts."
+                            if !drv_ver.is_empty() {
+                                format!("Kernel FUSE3 {} available for rootless cloud mounts.", drv_ver)
+                            } else {
+                                "Kernel FUSE3 is available for rootless cloud mounts.".into()
+                            }
                         } else {
-                            "Installs fuse3 directly via system package manager."
+                            "Installs fuse3 directly via system package manager.".into()
                         };
                         ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
                         ui.add_space(8.0);
@@ -2385,13 +2508,70 @@ impl CloudStreamGui {
                                 self.setup_ui.bg_rx = Some(rx);
                                 self.setup_ui.bg_busy_label = Some(format!("Installing {}...", eng));
                                 std::thread::spawn(move || {
-                                    let res = setup::install_mount_driver(|m| {
+                                    let res = setup::check_or_update_mount_driver("", true, |m| {
                                         let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
                                     })
                                     .map_err(|e| e.to_string());
                                     let _ = tx.send(SetupBgEvent::MountDriverInstalled(res));
                                 });
                             }
+                        } else if !cfg!(target_os = "macos") {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(ver) = self.setup_ui.confirm_reinstall_driver.clone() {
+                                    ui.label(
+                                        RichText::new(format!("Already on latest ({}). Reinstall same version?", ver))
+                                            .size(11.0)
+                                            .color(p.accent_amber),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !is_busy,
+                                            egui::Button::new(
+                                                RichText::new(format!("Reinstall {}", ver))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.text_on_accent),
+                                            )
+                                            .fill(p.accent_amber),
+                                        )
+                                        .clicked()
+                                    {
+                                        let cur_ver = drv_ver.clone();
+                                        self.setup_ui.confirm_reinstall_driver = None;
+                                        let (tx, rx) = channel();
+                                        self.setup_ui.bg_rx = Some(rx);
+                                        self.setup_ui.bg_busy_label = Some(format!("Reinstalling {} {}...", eng, ver));
+                                        std::thread::spawn(move || {
+                                            let res = setup::check_or_update_mount_driver(&cur_ver, true, |m| {
+                                                let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
+                                            })
+                                            .map_err(|e| e.to_string());
+                                            let _ = tx.send(SetupBgEvent::MountDriverInstalled(res));
+                                        });
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        self.setup_ui.confirm_reinstall_driver = None;
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Ready for virtual drives").size(11.5).strong().color(p.accent_emerald));
+                                    if ui
+                                        .add_enabled(!is_busy, egui::Button::new(format!("Update {}", eng)).small())
+                                        .clicked()
+                                    {
+                                        let cur_ver = drv_ver.clone();
+                                        let (tx, rx) = channel();
+                                        self.setup_ui.bg_rx = Some(rx);
+                                        self.setup_ui.bg_busy_label = Some(format!("Checking latest {} version...", eng));
+                                        std::thread::spawn(move || {
+                                            let res = setup::check_or_update_mount_driver(&cur_ver, false, |m| {
+                                                let _ = tx.send(SetupBgEvent::Progress(m.to_string()));
+                                            })
+                                            .map_err(|e| e.to_string());
+                                            let _ = tx.send(SetupBgEvent::MountDriverInstalled(res));
+                                        });
+                                    }
+                                }
+                            });
                         } else {
                             ui.label(RichText::new("Ready for virtual drives").size(11.5).strong().color(p.accent_emerald));
                         }
@@ -2406,6 +2586,10 @@ impl CloudStreamGui {
                     .inner_margin(egui::Margin::same(11.0))
                     .show(&mut cols[2], |ui| {
                         let ok = self.setup_ui.prereq.thermal_helper_active;
+                        let helper_ver = self.setup_ui.prereq.thermal_helper_version.clone();
+                        let app_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                        let helper_up_to_date = helper_ver.is_empty()
+                            || setup::is_installed_up_to_date(&helper_ver, &app_ver);
                         status_dot_label(
                             ui,
                             if ok { p.accent_emerald } else { p.accent_amber },
@@ -2415,9 +2599,13 @@ impl CloudStreamGui {
                         );
                         ui.add_space(4.0);
                         let desc = if ok {
-                            "Live NVMe/SATA temps & I/O active for Thermal Guard."
+                            if !helper_ver.is_empty() {
+                                format!("Helper {} — live NVMe/SATA temps & I/O active.", helper_ver)
+                            } else {
+                                "Live NVMe/SATA temps & I/O active for Thermal Guard.".into()
+                            }
                         } else {
-                            "Enables live SSD temps & auto-throttling with 1 click (no scripts)."
+                            "Enables live SSD temps & auto-throttling with 1 click (no scripts).".into()
                         };
                         ui.label(RichText::new(desc).size(11.5).color(p.text_muted));
                         ui.add_space(8.0);
@@ -2438,7 +2626,62 @@ impl CloudStreamGui {
                                 self.trigger_thermal_helper_install();
                             }
                         } else {
-                            ui.label(RichText::new("Live NVMe/SATA ready").size(11.5).strong().color(p.accent_emerald));
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(ver) = self.setup_ui.confirm_reinstall_helper.clone() {
+                                    ui.label(
+                                        RichText::new(format!("Already running {}. Reinstall same version (UAC)?", ver))
+                                            .size(11.0)
+                                            .color(p.accent_amber),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !is_busy,
+                                            egui::Button::new(
+                                                RichText::new(format!("Reinstall {}", ver))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.text_on_accent),
+                                            )
+                                            .fill(p.accent_amber),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.setup_ui.confirm_reinstall_helper = None;
+                                        self.trigger_thermal_helper_install();
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        self.setup_ui.confirm_reinstall_helper = None;
+                                    }
+                                } else if !helper_up_to_date {
+                                    if ui
+                                        .add_enabled(
+                                            !is_busy,
+                                            egui::Button::new(
+                                                RichText::new(format!("Update Helper ({} → {})", helper_ver, app_ver))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.text_on_accent),
+                                            )
+                                            .fill(p.accent_cyan),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_thermal_helper_install();
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Live NVMe/SATA ready").size(11.5).strong().color(p.accent_emerald));
+                                    if ui
+                                        .add_enabled(!is_busy, egui::Button::new("Update Helper").small())
+                                        .clicked()
+                                    {
+                                        self.setup_ui.confirm_reinstall_helper = Some(app_ver.clone());
+                                        self.set_toast(
+                                            ToastKind::Info,
+                                            format!("SSD Sensor Helper is already on the latest version ({}).", app_ver),
+                                        );
+                                    }
+                                }
+                            });
                         }
                     });
             });
@@ -2996,10 +3239,18 @@ impl CloudStreamGui {
                             }
                             if ui.button("Cancel Wizard").clicked() {
                                 setup::cancel_active_wizard(&self.setup_ui.bg_cancel_pid);
-                                self.rollback_new_stub_if_needed();
+                                let preserved = self.rollback_new_stub_if_needed(true);
                                 self.setup_ui.wizard_active = false;
                                 self.setup_ui.wizard_prompt = None;
-                                self.set_toast(ToastKind::Warning, "Cancelled account setup (no broken stub saved).");
+                                if preserved {
+                                    self.refresh_setup_discovery();
+                                    self.set_toast(
+                                        ToastKind::Success,
+                                        "Sign-in already completed — saved account is available in Step 2.",
+                                    );
+                                } else {
+                                    self.set_toast(ToastKind::Warning, "Cancelled account setup (no broken stub saved).");
+                                }
                             }
                         });
                         if trigger_continue && !is_busy {
@@ -3019,6 +3270,50 @@ impl CloudStreamGui {
                                 let _ = tx.send(SetupBgEvent::WizardStep(res));
                             });
                         }
+                    } else {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Finalizing provider configuration...").size(12.5).color(p.text_muted));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !is_busy,
+                                    egui::Button::new(RichText::new("Continue >").strong().color(p.text_on_accent))
+                                        .fill(p.accent_cyan),
+                                )
+                                .clicked()
+                            {
+                                let bin = rclone_bin.clone();
+                                let conf = rclone_conf.clone();
+                                let rem = self.setup_ui.wizard_remote_name.clone();
+                                let is_rec = self.setup_ui.wizard_is_reconnect;
+                                let st_tok = prompt.state.clone();
+                                let cancel = self.setup_ui.bg_cancel_pid.clone();
+                                let (tx, rx) = channel();
+                                self.setup_ui.bg_rx = Some(rx);
+                                self.setup_ui.bg_busy_label = Some("Finalizing provider setup...".into());
+                                std::thread::spawn(move || {
+                                    let res = setup::wizard_continue(&bin, &conf, &rem, is_rec, &st_tok, "", &cancel)
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(SetupBgEvent::WizardStep(res));
+                                });
+                            }
+                            if ui.button("Cancel Wizard").clicked() {
+                                setup::cancel_active_wizard(&self.setup_ui.bg_cancel_pid);
+                                let preserved = self.rollback_new_stub_if_needed(true);
+                                self.setup_ui.wizard_active = false;
+                                self.setup_ui.wizard_prompt = None;
+                                if preserved {
+                                    self.refresh_setup_discovery();
+                                    self.set_toast(
+                                        ToastKind::Success,
+                                        "Sign-in already completed — saved account is available in Step 2.",
+                                    );
+                                } else {
+                                    self.set_toast(ToastKind::Warning, "Cancelled account setup (no broken stub saved).");
+                                }
+                            }
+                        });
                     }
                 } else {
                     ui.label(RichText::new("Waiting for browser sign-in or rclone response...").color(p.text_muted));
@@ -4977,6 +5272,24 @@ impl CloudStreamGui {
                     open_path_in_shell(URL_RELEASES);
                 }
 
+                let is_busy = self.setup_ui.bg_rx.is_some();
+                if ui
+                    .add_enabled(
+                        !is_busy,
+                        egui::Button::new(RichText::new("Check for Updates").size(13.0))
+                            .min_size(Vec2::new(145.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    let (tx, rx) = channel();
+                    self.setup_ui.bg_rx = Some(rx);
+                    self.setup_ui.bg_busy_label = Some("Checking latest CloudStream release...".into());
+                    std::thread::spawn(move || {
+                        let res = setup::check_cloudstream_latest_release().map_err(|e| e.to_string());
+                        let _ = tx.send(SetupBgEvent::AppUpdateChecked(res));
+                    });
+                }
+
                 if ui
                     .add(
                         egui::Button::new(RichText::new("Report an Issue  ↗").size(13.0))
@@ -4997,6 +5310,55 @@ impl CloudStreamGui {
                     open_path_in_shell(URL_LICENSE);
                 }
             });
+
+            if let Some((up_to_date, ver, url)) = self.setup_ui.app_update_status.clone() {
+                ui.add_space(10.0);
+                let accent = if up_to_date { p.accent_emerald } else { p.accent_cyan };
+                egui::Frame::none()
+                    .fill(p.bg_toast)
+                    .stroke(Stroke::new(1.0_f32, accent))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if up_to_date {
+                                ui.label(
+                                    RichText::new(format!("You are on the latest version (CloudStream {}).", ver))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(p.accent_emerald),
+                                );
+                                if ui.small_button("Reinstall / Open Release Page Anyway ↗").clicked() {
+                                    open_path_in_shell(&url);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("Update available: CloudStream {} is ready to download.", ver))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(p.accent_cyan),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("Download CloudStream {} ↗", ver))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.text_on_accent),
+                                        )
+                                        .fill(p.accent_cyan),
+                                    )
+                                    .clicked()
+                                {
+                                    open_path_in_shell(&url);
+                                }
+                            }
+                            if ui.small_button("Dismiss").clicked() {
+                                self.setup_ui.app_update_status = None;
+                            }
+                        });
+                    });
+            }
 
             ui.add_space(8.0);
             ui.label(

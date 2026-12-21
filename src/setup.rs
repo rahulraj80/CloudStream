@@ -4,13 +4,16 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zip::ZipArchive;
+
+static WIZARD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -89,8 +92,102 @@ pub struct PrereqStatus {
     pub rclone_version: String,
     pub mount_engine_name: String,
     pub mount_driver_installed: bool,
+    #[serde(default)]
+    pub mount_driver_version: String,
     pub thermal_helper_active: bool,
+    #[serde(default)]
+    pub thermal_helper_version: String,
     pub available_drive_letters: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateOutcome<T> {
+    AlreadyUpToDate {
+        installed_ver: String,
+        #[allow(dead_code)]
+        latest_ver: String,
+    },
+    Updated(T),
+}
+
+/// Extracts the first numeric dotted version sequence (e.g. "rclone v1.73.5" -> [1, 73, 5]).
+pub fn parse_version_tuple(raw: &str) -> Vec<u64> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut has_dot = false;
+            let mut end = i;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_digit() {
+                    end += 1;
+                } else if b == b'.'
+                    && end + 1 < bytes.len()
+                    && bytes[end + 1].is_ascii_digit()
+                {
+                    has_dot = true;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if has_dot {
+                let slice = &raw[start..end];
+                let parts: Vec<u64> = slice
+                    .split('.')
+                    .filter_map(|p| p.parse::<u64>().ok())
+                    .collect();
+                if !parts.is_empty() {
+                    return parts;
+                }
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Vec::new()
+}
+
+/// Formats a raw version string into canonical "vA.B.C" form when numeric parts are found.
+pub fn normalize_version_tag(raw: &str) -> String {
+    let parts = parse_version_tuple(raw);
+    if parts.is_empty() {
+        raw.trim().to_string()
+    } else {
+        let joined = parts
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        format!("v{}", joined)
+    }
+}
+
+/// Compares two dotted numeric version tuples, treating missing trailing components as 0.
+pub fn compare_version_tuples(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => continue,
+            non_eq => return non_eq,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Returns true only when both strings parse to numeric versions and `installed >= latest`.
+pub fn is_installed_up_to_date(installed: &str, latest: &str) -> bool {
+    let inst = parse_version_tuple(installed);
+    let lat = parse_version_tuple(latest);
+    if inst.is_empty() || lat.is_empty() {
+        return false;
+    }
+    compare_version_tuples(&inst, &lat) != std::cmp::Ordering::Less
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -747,24 +844,75 @@ pub fn check_thermal_helper_active() -> bool {
     }
 }
 
+pub fn probe_installed_thermal_helper_version() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let helper_exe = Path::new(r"C:\Program Files\CloudStream\cloudstream.exe");
+        if !helper_exe.exists() {
+            return None;
+        }
+        let out = Command::new(helper_exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let norm = normalize_version_tag(&txt);
+        if norm.starts_with('v') {
+            Some(norm)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn check_prerequisites(configured_rclone: &str) -> PrereqStatus {
     let (rclone_installed, rclone_path, rclone_version) = match detect_rclone_binary(configured_rclone) {
         Some((p, ver)) => (true, p.to_string_lossy().into_owned(), ver),
         None => (false, configured_rclone.to_string(), "Not installed".into()),
+    };
+    let mount_driver_installed = winfsp::is_winfsp_installed();
+    let mount_driver_version = if mount_driver_installed {
+        winfsp::detect_mount_driver_version().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let thermal_helper_active = check_thermal_helper_active();
+    let thermal_helper_version = if cfg!(windows) {
+        probe_installed_thermal_helper_version().unwrap_or_default()
+    } else {
+        String::new()
     };
     PrereqStatus {
         rclone_installed,
         rclone_path,
         rclone_version,
         mount_engine_name: winfsp::mount_engine_name().to_string(),
-        mount_driver_installed: winfsp::is_winfsp_installed(),
-        thermal_helper_active: check_thermal_helper_active(),
+        mount_driver_installed,
+        mount_driver_version,
+        thermal_helper_active,
+        thermal_helper_version,
         available_drive_letters: available_windows_drive_letters(),
     }
 }
 
-/// Zero-admin 1-click download & SHA-256-verified in-memory install of official unmodified `rclone`.
-pub fn install_rclone_portable(progress: impl Fn(&str)) -> Result<(PathBuf, String)> {
+/// Zero-admin 1-click check/update/install of official unmodified `rclone`.
+/// When `!force_reinstall` and `installed_version >= latest`, returns `UpdateOutcome::AlreadyUpToDate`
+/// without downloading or modifying any binary or config.
+pub fn check_or_update_rclone(
+    installed_version: &str,
+    force_reinstall: bool,
+    progress: impl Fn(&str),
+) -> Result<UpdateOutcome<(PathBuf, String)>> {
     let os_slug = match std::env::consts::OS {
         "windows" => "windows",
         "linux" => "linux",
@@ -796,6 +944,17 @@ pub fn install_rclone_portable(progress: impl Fn(&str)) -> Result<(PathBuf, Stri
         }
     }
     let ver_tag = ver.trim_start_matches("rclone ").trim();
+
+    if !force_reinstall
+        && !installed_version.trim().is_empty()
+        && is_installed_up_to_date(installed_version, ver_tag)
+    {
+        return Ok(UpdateOutcome::AlreadyUpToDate {
+            installed_ver: normalize_version_tag(installed_version),
+            latest_ver: normalize_version_tag(ver_tag),
+        });
+    }
+
     let zip_name = format!("rclone-{}-{}-{}.zip", ver_tag, os_slug, arch_slug);
 
     progress(&format!("Fetching official SHA256SUMS for {}...", ver_tag));
@@ -886,21 +1045,31 @@ pub fn install_rclone_portable(progress: impl Fn(&str)) -> Result<(PathBuf, Stri
     }
 
     let ver_line = probe_rclone_version(&dest).unwrap_or_else(|| format!("rclone {}", ver_tag));
-    Ok((dest, ver_line))
+    Ok(UpdateOutcome::Updated((dest, ver_line)))
 }
 
-/// 1-click zero-preinstall driver installer:
-/// - Windows: Downloads the official signed WinFsp MSI directly from GitHub Releases and runs built-in `msiexec /passive` (no `winget` required!).
-/// - Linux: Runs `pkexec` with distro-native package manager (`apt-get update && install`, `dnf`, `zypper`, `pacman`, `apk`).
+#[allow(dead_code)]
+pub fn install_rclone_portable(progress: impl Fn(&str)) -> Result<(PathBuf, String)> {
+    match check_or_update_rclone("", true, progress)? {
+        UpdateOutcome::Updated(v) => Ok(v),
+        UpdateOutcome::AlreadyUpToDate { installed_ver, .. } => {
+            Err(anyhow!("Unexpected up-to-date state for {}", installed_ver))
+        }
+    }
+}
+
+/// 1-click zero-preinstall driver check/update/installer:
+/// - Windows: Checks GitHub Releases latest MSI version against installed `winfsp-x64.dll` version before downloading.
+/// - Linux: Runs `pkexec` with distro-native package manager (`apt-get`, `dnf`, `zypper`, `pacman`, `apk`).
 /// - macOS: Built-in `rclone nfsmount` works out of the box with zero installs.
-pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
+pub fn check_or_update_mount_driver(
+    installed_version: &str,
+    force_reinstall: bool,
+    progress: impl Fn(&str),
+) -> Result<UpdateOutcome<String>> {
     #[cfg(windows)]
     {
-        if winfsp::is_winfsp_installed() {
-            return Ok("WinFsp is already installed.".into());
-        }
-
-        progress("Fetching latest official WinFsp MSI from GitHub Releases...");
+        progress("Checking latest official WinFsp release...");
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .user_agent(format!("CloudStream/{}", env!("CARGO_PKG_VERSION")))
@@ -910,13 +1079,15 @@ pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
             .send()?
             .error_for_status()?
             .json()?;
-        let msi_url = release_json["assets"]
+        let (msi_name, msi_url) = release_json["assets"]
             .as_array()
             .and_then(|assets| {
                 assets.iter().find_map(|a| {
                     let name = a["name"].as_str()?;
                     if name.to_ascii_lowercase().ends_with(".msi") {
-                        a["browser_download_url"].as_str().map(|s| s.to_string())
+                        a["browser_download_url"]
+                            .as_str()
+                            .map(|url| (name.to_string(), url.to_string()))
                     } else {
                         None
                     }
@@ -924,7 +1095,33 @@ pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
             })
             .ok_or_else(|| anyhow!("No WinFsp MSI found in latest GitHub release."))?;
 
-        progress("Downloading official signed WinFsp installer (no winget needed)...");
+        let raw_latest = if !parse_version_tuple(&msi_name).is_empty() {
+            msi_name.as_str()
+        } else {
+            release_json["tag_name"].as_str().unwrap_or("")
+        };
+        let latest_ver = normalize_version_tag(raw_latest);
+        let cur_ver = if !installed_version.trim().is_empty() {
+            installed_version.trim().to_string()
+        } else {
+            winfsp::detect_mount_driver_version().unwrap_or_default()
+        };
+
+        if winfsp::is_winfsp_installed()
+            && !force_reinstall
+            && !cur_ver.is_empty()
+            && is_installed_up_to_date(&cur_ver, &latest_ver)
+        {
+            return Ok(UpdateOutcome::AlreadyUpToDate {
+                installed_ver: normalize_version_tag(&cur_ver),
+                latest_ver,
+            });
+        }
+
+        progress(&format!(
+            "Downloading official signed WinFsp {} installer (no winget needed)...",
+            latest_ver
+        ));
         let msi_bytes = client
             .get(&msi_url)
             .send()?
@@ -950,7 +1147,10 @@ pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
         let _ = fs::remove_file(&msi_path);
 
         if winfsp::is_winfsp_installed() {
-            Ok("WinFsp installed successfully!".into())
+            Ok(UpdateOutcome::Updated(format!(
+                "WinFsp {} installed and ready!",
+                latest_ver
+            )))
         } else {
             Err(anyhow!(
                 "WinFsp installer exited with {} and WinFsp was not detected.",
@@ -961,30 +1161,44 @@ pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
 
     #[cfg(target_os = "linux")]
     {
-        if winfsp::is_winfsp_installed() {
-            return Ok("FUSE3 is already installed and ready.".into());
+        if winfsp::is_winfsp_installed() && !force_reinstall {
+            let ver = if installed_version.trim().is_empty() {
+                "installed".to_string()
+            } else {
+                normalize_version_tag(installed_version)
+            };
+            return Ok(UpdateOutcome::AlreadyUpToDate {
+                installed_ver: ver,
+                latest_ver: "system package".into(),
+            });
         }
         progress("Installing fuse3 via system package manager (pkexec)...");
         let status = if Path::new("/usr/bin/apt-get").exists() {
-            Command::new("pkexec")
-                .args(["sh", "-c", "apt-get update && apt-get install -y fuse3"])
-                .status()
+            let cmd_str = if force_reinstall {
+                "apt-get update && apt-get install --reinstall -y fuse3"
+            } else {
+                "apt-get update && apt-get install -y fuse3"
+            };
+            Command::new("pkexec").args(["sh", "-c", cmd_str]).status()
         } else if Path::new("/usr/bin/dnf").exists() {
-            Command::new("pkexec")
-                .args(["dnf", "install", "-y", "fuse3"])
-                .status()
+            let sub = if force_reinstall { "reinstall" } else { "install" };
+            Command::new("pkexec").args(["dnf", sub, "-y", "fuse3"]).status()
         } else if Path::new("/usr/bin/zypper").exists() {
-            Command::new("pkexec")
-                .args(["zypper", "--non-interactive", "install", "fuse3"])
-                .status()
+            if force_reinstall {
+                Command::new("pkexec")
+                    .args(["zypper", "--non-interactive", "install", "--force", "fuse3"])
+                    .status()
+            } else {
+                Command::new("pkexec")
+                    .args(["zypper", "--non-interactive", "install", "fuse3"])
+                    .status()
+            }
         } else if Path::new("/usr/bin/pacman").exists() {
             Command::new("pkexec")
                 .args(["pacman", "-S", "--noconfirm", "fuse3"])
                 .status()
         } else if Path::new("/sbin/apk").exists() || Path::new("/usr/bin/apk").exists() {
-            Command::new("pkexec")
-                .args(["apk", "add", "fuse3"])
-                .status()
+            Command::new("pkexec").args(["apk", "add", "fuse3"]).status()
         } else {
             return Err(anyhow!(
                 "No supported package manager detected. Please install `fuse3` manually."
@@ -993,7 +1207,7 @@ pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
         .context("Failed to launch pkexec for fuse3 installation")?;
 
         if status.success() && winfsp::is_winfsp_installed() {
-            Ok("FUSE3 installed successfully!".into())
+            Ok(UpdateOutcome::Updated("FUSE3 installed and ready!".into()))
         } else {
             Err(anyhow!("Package manager exited with {}", status))
         }
@@ -1001,15 +1215,56 @@ pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = progress;
-        Ok("macOS built-in NFS mount (rclone nfsmount) is ready out of the box!".into())
+        let _ = (installed_version, force_reinstall, progress);
+        Ok(UpdateOutcome::AlreadyUpToDate {
+            installed_ver: "Built-in NFS".into(),
+            latest_ver: "Built-in NFS".into(),
+        })
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = progress;
+        let _ = (installed_version, force_reinstall, progress);
         Err(anyhow!("Automatic mount driver install is not available on this OS."))
     }
+}
+
+#[allow(dead_code)]
+pub fn install_mount_driver(progress: impl Fn(&str)) -> Result<String> {
+    match check_or_update_mount_driver("", true, progress)? {
+        UpdateOutcome::Updated(msg) => Ok(msg),
+        UpdateOutcome::AlreadyUpToDate { installed_ver, .. } => {
+            Ok(format!("Mount driver {} is already up to date.", installed_ver))
+        }
+    }
+}
+
+/// Checks the latest published CloudStream GitHub release against `CARGO_PKG_VERSION`.
+/// Returns `(display_version_tag, release_html_url, is_up_to_date)`.
+pub fn check_cloudstream_latest_release() -> Result<(String, String, bool)> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("CloudStream/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let json: serde_json::Value = client
+        .get("https://api.github.com/repos/rahulraj80/CloudStream/releases/latest")
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let tag_name = json["tag_name"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Missing tag_name in GitHub release response"))?;
+    let html_url = json["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/rahulraj80/CloudStream/releases")
+        .to_string();
+    let up_to_date = is_installed_up_to_date(env!("CARGO_PKG_VERSION"), tag_name);
+    let display_ver = if up_to_date {
+        normalize_version_tag(env!("CARGO_PKG_VERSION"))
+    } else {
+        normalize_version_tag(tag_name)
+    };
+    Ok((display_ver, html_url, up_to_date))
 }
 
 /// Optional zero-Homebrew direct `macFUSE` installer on macOS.
@@ -1479,28 +1734,134 @@ pub fn delete_remote(bin: &str, config_path: &str, remote_name: &str) -> Result<
     }
 }
 
+/// Returns true when `remote_name` already has a non-empty OAuth `token` saved in `rclone.conf`.
+pub fn remote_has_oauth_token(bin: &str, config_path: &str, remote_name: &str) -> bool {
+    let Ok(out) = new_rclone_cmd(bin, config_path)
+        .args(["config", "dump"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return false;
+    };
+    val.get(remote_name)
+        .and_then(|r| r.get("token"))
+        .and_then(|t| t.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Runs a cancellable `rclone` config command capturing stdout/stderr into shared temp files
+/// and waiting strictly on the `rclone` process handle (`child.wait()`).
+/// This prevents Windows pipe-handle inheritance deadlocks when `rclone` launches a browser
+/// process for OAuth sign-in that stays open after `rclone` exits.
 fn run_cancellable_rclone(
     mut cmd: Command,
     cancel_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<std::process::Output> {
+    let tmp_dir = app_local_data_dir().join("tmp");
+    fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("Failed to create wizard temp dir {}", tmp_dir.display()))?;
+    let seq = WIZARD_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let my_pid = std::process::id();
+    let out_path = tmp_dir.join(format!("rclone_wiz_{}_{}.out", my_pid, seq));
+    let err_path = tmp_dir.join(format!("rclone_wiz_{}_{}.err", my_pid, seq));
+
+    let open_shared = |p: &Path| -> Result<fs::File> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            opts.share_mode(0x0000_0007);
+        }
+        opts.open(p)
+            .with_context(|| format!("Failed to open wizard capture file {}", p.display()))
+    };
+
+    let out_file = open_shared(&out_path)?;
+    let err_file = open_shared(&err_path)?;
+
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let child = cmd.spawn().context("Failed to spawn rclone config wizard")?;
+    let mut child = cmd.spawn().context("Failed to spawn rclone config wizard")?;
     let pid = child.id();
     if let Ok(mut g) = cancel_pid.lock() {
         *g = Some(pid);
     }
-    let out = child.wait_with_output();
+    let status = child.wait();
     if let Ok(mut g) = cancel_pid.lock() {
         if *g == Some(pid) {
             *g = None;
         }
     }
-    Ok(out?)
+
+    let stdout = fs::read(&out_path).unwrap_or_default();
+    let stderr = fs::read(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+
+    Ok(std::process::Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
+}
+
+fn finish_or_prompt_wizard(
+    bin: &str,
+    config_path: &str,
+    remote_name: &str,
+    is_reconnect: bool,
+    mut prompt: WizardPrompt,
+    cancel_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<WizardPrompt> {
+    for _ in 0..6 {
+        if prompt.state.trim().is_empty()
+            || prompt.option.is_some()
+            || !prompt.error.trim().is_empty()
+        {
+            break;
+        }
+        let mut cmd = Command::new(bin);
+        cmd.args(["--config", config_path, "config"]);
+        if is_reconnect {
+            let remote_spec = format!("{}:", remote_name.trim_end_matches(':'));
+            cmd.args([
+                "reconnect",
+                &remote_spec,
+                "--continue",
+                "--state",
+                &prompt.state,
+                "--result",
+                "",
+                "--non-interactive",
+            ]);
+        } else {
+            cmd.args([
+                "update",
+                remote_name,
+                "--continue",
+                "--state",
+                &prompt.state,
+                "--result",
+                "",
+                "--non-interactive",
+            ]);
+        }
+        let out = run_cancellable_rclone(cmd, cancel_pid)?;
+        prompt = parse_wizard_output(out)?;
+    }
+    Ok(prompt)
 }
 
 pub fn cancel_active_wizard(cancel_pid: &Arc<Mutex<Option<u32>>>) {
@@ -1581,7 +1942,8 @@ pub fn wizard_start_create(
     }
     cmd.arg("--non-interactive");
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
-    parse_wizard_output(out)
+    let prompt = parse_wizard_output(out)?;
+    finish_or_prompt_wizard(bin, config_path, remote_name, false, prompt, cancel_pid)
 }
 
 /// Starts browser re-authentication for an existing remote using `--non-interactive`.
@@ -1603,7 +1965,8 @@ pub fn wizard_start_reconnect(
         "--non-interactive",
     ]);
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
-    parse_wizard_output(out)
+    let prompt = parse_wizard_output(out)?;
+    finish_or_prompt_wizard(bin, config_path, remote_name, true, prompt, cancel_pid)
 }
 
 /// Advances either a `create` or `reconnect` wizard step with the user's answer.
@@ -1644,5 +2007,27 @@ pub fn wizard_continue(
         ]);
     }
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
-    parse_wizard_output(out)
+    let prompt = parse_wizard_output(out)?;
+    finish_or_prompt_wizard(bin, config_path, remote_name, is_reconnect, prompt, cancel_pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_parsing_and_comparison() {
+        assert_eq!(parse_version_tuple("rclone v1.73.5"), vec![1, 73, 5]);
+        assert_eq!(parse_version_tuple("winfsp-2.2.26323.msi"), vec![2, 2, 26323]);
+        assert_eq!(parse_version_tuple("cloudstream 0.6.2"), vec![0, 6, 2]);
+        assert_eq!(normalize_version_tag("rclone v1.73.5"), "v1.73.5");
+        assert_eq!(normalize_version_tag("winfsp-2.2.26323.msi"), "v2.2.26323");
+
+        assert!(is_installed_up_to_date("rclone v1.73.5", "rclone v1.73.5"));
+        assert!(!is_installed_up_to_date("rclone v1.73.4", "rclone v1.73.5"));
+        assert!(is_installed_up_to_date("v2.2.26323", "winfsp-2.2.26323.msi"));
+        assert!(is_installed_up_to_date("0.6.2", "v0.6.1"));
+        assert!(!is_installed_up_to_date("0.6.1", "v0.6.2"));
+        assert!(!is_installed_up_to_date("Checking...", "v1.73.5"));
+    }
 }
