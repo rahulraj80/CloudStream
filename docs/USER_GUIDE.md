@@ -68,8 +68,8 @@ This guide is designed to be **the only guide you need** — from downloading a 
 ## Zero-Preinstall First-Time Setup (`Setup & Accounts`)
 
 ### Download & Launch
-- **Windows (10/11, x64):** Download `cloudstream-v0.6.3-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
-- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.3-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
+- **Windows (10/11, x64):** Download `cloudstream-v0.6.4-windows-x64.exe` from [Releases](https://github.com/rahulraj80/CloudStream/releases), rename to `cloudstream.exe`, and double-click to launch.
+- **Linux (`x86_64` / `aarch64`):** Download `cloudstream-v0.6.4-linux-x64` (or `linux-aarch64`), run `chmod +x` and launch `./cloudstream`.
 - **macOS (`arm64` / `x86_64`):** Install via `cargo install --git https://github.com/rahulraj80/CloudStream` and run `cloudstream`.
 
 On a brand-new install, CloudStream opens cleanly to **`Setup & Accounts`** (no fake pre-filled remotes or missing folders):
@@ -92,6 +92,7 @@ On a brand-new install, CloudStream opens cleanly to **`Setup & Accounts`** (no 
    - Click **`Save & Reload Drives *`** when you change toggles or drive letters — drives mount/unmount live with no restart.
 3. **Step 3 — Add a Cloud Account (Direct Login OR Browser Sign-In):**
    - Pick any popular provider tile (or click **`All 70+ Providers...`**).
+   - **Pick Your Account / Mount Name (`Google_rahulraj`, `OneDrive_work`):** CloudStream suggests a `<Provider>_<account>` name so parallel accounts from the same provider are easy to distinguish everywhere. Direct-login providers auto-fill from your username/email; OAuth providers detect your signed-in account handle automatically if left at the default placeholder. You can customize it right here **or rename it anytime later in Settings → Account & Mount Names**.
    - **OAuth Providers** (OneDrive, Google Drive, Dropbox, Box, pCloud) launch browser sign-in with plain-English prompts and an optional collapsible **Client ID / Secret** section. Leaving your browser open after `"Success!"` never blocks setup.
    - **Direct Login Providers** (MEGA, Nextcloud/WebDAV, S3/R2, Backblaze B2, SFTP, SMB, FTP) show inline login fields with a **Show passwords** toggle, required-field validation, and `Enter`-to-submit.
    - Click **`Need Help? Step-by-Step Guide`** inside Step 3 anytime to expand the built-in checklist, direct console links, and 1-click copy buttons right next to the form.
@@ -286,6 +287,7 @@ Traditional sync clients scan every folder equally — grinding old archives at 
 - **Smart Sync (Default — Recommended):** Passive kernel watcher (`ReadDirectoryChangesW` / `inotify` / `FSEvents`, **0% idle CPU, 0 disk IOPS**) automatically promotes touched folders to **Tier 0 (Hot)** — even folders you just added, **no restart required**! Pin any folder to a fixed tier or switch back to `Auto (Smart Adaptive)` directly in the table.
 - **Scheduled Sync:** Fixed intervals (`tier1`, `tier2`, or custom `+ Add Tier`), ignoring edit recency.
 - **Cloud Folder Browser (`Browse Cloud...`):** Pick existing cloud folders straight from your remote in **Smart Sync & Folders** instead of typing case-sensitive paths by hand.
+- **Cloud Change Alerts (Delta Watch — OneDrive, Google Drive & Dropbox):** Alongside the passive local watcher, CloudStream polls a single ~1 KB cursor endpoint per account every 2 minutes (**0 SSD I/O**). Cloud edits made on your phone/web trigger `bisync` within ~1–2 minutes, while unchanged folders skip launching `rclone bisync` completely (with a configurable 12-hour safety full check). Toggle it directly in **Smart Sync & Folders** or tune intervals in **Settings**.
 - **Safety Guardrails:** Smart Schedule automatically clamps intervals/windows so they can never invert (`Tier 0 ≤ Tier 1 ≤ Tier 2 ≤ Tier 3`), and removing a folder uses 2-click confirmation (`Remove` / `Keep`) without touching cloud files.
 
 ---
@@ -334,7 +336,7 @@ Decoupled **Performance Profile** (`Quiet 15M` / `Normal 40M` / `Full Speed`) an
 
 ![CloudStream Settings](screenshots/settings.png)
 
-Change startup behavior, Virtual Drive settings, VFS Cache Cap, Cache Eviction Age, CFAPI Sync Root, `rclone` paths, and SSD telemetry polling directly without editing TOML — **Save Settings** syncs cleanly with your Primary account and **hot-reloads streaming engines live** with zero restart required. Raw `cloudstream.toml` remains available as a secondary advanced button at the bottom.
+Change startup behavior, Virtual Drive settings, **Account & Mount Names** (rename any linked account's Explorer label live), **Cloud Change Alerts (Delta Watch)** polling/safety intervals, VFS Cache Cap, Cache Eviction Age, CFAPI Sync Root, `rclone` paths, and SSD telemetry polling directly without editing TOML — **Save Settings** syncs cleanly and **hot-reloads streaming engines live** with zero restart required. Raw `cloudstream.toml` remains available as a secondary advanced button at the bottom.
 
 ### 7. Logs (Built-In Viewer)
 
