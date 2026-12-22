@@ -54,6 +54,15 @@ pub struct RuntimeState {
     /// Per-remote virtual drive mount error reasons (cleared on successful mount/reload)
     #[serde(default)]
     pub mount_errors: BTreeMap<String, String>,
+    /// Remotes currently monitored via cursor-based Cloud Delta polling
+    #[serde(default)]
+    pub cloud_delta_active_remotes: Vec<String>,
+    /// Count of redundant `rclone bisync` runs skipped because neither local nor cloud changed
+    #[serde(default)]
+    pub cloud_delta_skipped: u64,
+    /// Count of offline folder syncs triggered early by Cloud Delta change alerts
+    #[serde(default)]
+    pub cloud_delta_triggers: u64,
     /// In-memory activity log ring buffer (last 200 events)
     pub logs: VecDeque<String>,
 }
@@ -86,6 +95,9 @@ impl RuntimeState {
             active_mounts: Vec::new(),
             active_cfapi_roots: Vec::new(),
             mount_errors: BTreeMap::new(),
+            cloud_delta_active_remotes: Vec::new(),
+            cloud_delta_skipped: 0,
+            cloud_delta_triggers: 0,
             logs: VecDeque::with_capacity(200),
         }
     }
@@ -407,11 +419,15 @@ pub async fn run_sync_orchestrator(
     cfg: Arc<Mutex<AppConfig>>,
     state: Arc<Mutex<RuntimeState>>,
     ledger: Arc<Mutex<SmartActivityLedger>>,
+    delta_tracker: crate::cloud_delta::CloudDeltaTracker,
     mut cmd_rx: UnboundedReceiver<SyncCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut last_flush = tokio::time::Instant::now();
+    let mut last_remote_types_refresh = tokio::time::Instant::now() - Duration::from_secs(600);
+    let mut remote_types: HashMap<String, String> = HashMap::new();
     let mut scheduled_last_run: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut last_skip_check: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut failed_backoff: HashMap<String, tokio::time::Instant> = HashMap::new();
     const FAILURE_BACKOFF_SECS: u64 = 1800; // 30 min backoff on failing folders (e.g. missing remote dir)
     let boot_ready_at = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -428,7 +444,7 @@ pub async fn run_sync_orchestrator(
         if let Some(cmd) = immediate_cmd {
             failed_backoff.clear();
             let cfg_snap = cfg.lock().unwrap().clone();
-            handle_immediate_command(&cfg_snap, &state, &ledger, cmd).await;
+            handle_immediate_command(&cfg_snap, &state, &ledger, &remote_types, cmd).await;
             continue;
         }
 
@@ -444,6 +460,20 @@ pub async fn run_sync_orchestrator(
             continue;
         }
 
+        if last_remote_types_refresh.elapsed() >= Duration::from_secs(300) {
+            let bin = cfg_snap.rclone.binary_path.clone();
+            let conf = cfg_snap.rclone.config_path.clone();
+            if let Ok(list) = tokio::task::spawn_blocking(move || crate::setup::list_remotes(&bin, &conf)).await {
+                if let Ok(remotes) = list {
+                    remote_types = remotes
+                        .into_iter()
+                        .map(|r| (r.name.to_ascii_lowercase(), r.remote_type))
+                        .collect();
+                }
+            }
+            last_remote_types_refresh = tokio::time::Instant::now();
+        }
+
         let (mode, user_paused, speed) = {
             let mut st = state.lock().unwrap();
             let p = st.is_user_paused();
@@ -453,6 +483,81 @@ pub async fn run_sync_orchestrator(
         if user_paused || speed.is_none() {
             continue;
         }
+
+        let poll_secs = cfg_snap.smart_sync.cloud_delta_poll_secs.clamp(30, 600);
+        let max_delta_age = poll_secs * 3 + 60;
+        let safety_hours = cfg_snap.smart_sync.safety_reconcile_hours.max(1) as i64;
+
+        // 1. Immediate pull for any offline folders flagged by Cloud Delta change alerts!
+        let cloud_dirty = delta_tracker.take_dirty_folders();
+        for folder in cloud_dirty {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(until) = failed_backoff.get(&folder) {
+                if tokio::time::Instant::now() < *until {
+                    continue;
+                }
+            }
+            let cur_speed = {
+                let mut st = state.lock().unwrap();
+                if st.is_user_paused() {
+                    break;
+                }
+                st.effective_speed()
+            };
+            let Some((cur_bw, cur_tr)) = cur_speed else {
+                warn!("Thermal Guard paused Cloud Delta pull mid-cycle.");
+                break;
+            };
+            if let Ok(mut st) = state.lock() {
+                st.push_log(format!("Cloud change detected — syncing '{}'...", folder));
+            }
+            info!("Cloud Delta triggered immediate sync for '{}'...", folder);
+            let ok = sync_single_folder(&cfg_snap, &state, &ledger, &remote_types, &folder, cur_bw, cur_tr).await;
+            delta_tracker.clear_dirty_folder(&folder);
+            last_skip_check.remove(&folder);
+            if ok {
+                failed_backoff.remove(&folder);
+            } else {
+                failed_backoff.insert(
+                    folder.clone(),
+                    tokio::time::Instant::now() + Duration::from_secs(FAILURE_BACKOFF_SECS),
+                );
+            }
+        }
+
+        // Helper closure: checks whether a due folder can skip launching rclone bisync completely
+        let can_skip_idle = |folder: &str| -> bool {
+            if !cfg_snap.smart_sync.cloud_delta_enabled {
+                return false;
+            }
+            let (pending_local, last_synced) = ledger
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.folders
+                        .get(folder)
+                        .map(|e| (e.has_pending_local_changes, e.last_synced_utc))
+                })
+                .unwrap_or((true, None));
+            if pending_local {
+                return false;
+            }
+            let Some(last_ts) = last_synced else {
+                return false;
+            };
+            if (Utc::now() - last_ts) >= ChronoDuration::hours(safety_hours) {
+                return false;
+            }
+            let targets = cfg_snap.target_remotes_for_folder(folder);
+            if targets.is_empty() {
+                return false;
+            }
+            targets
+                .iter()
+                .all(|(prof, _, _)| delta_tracker.is_remote_delta_active(&prof.name, max_delta_age))
+        };
 
         match mode {
             SyncMode::Smart => {
@@ -478,6 +583,21 @@ pub async fn run_sync_orchestrator(
                             continue;
                         }
                     }
+                    if can_skip_idle(&folder) {
+                        let interval = ChronoDuration::minutes(tier.interval_minutes(&cfg_snap.smart_sync) as i64);
+                        let should_log_skip = last_skip_check
+                            .get(&folder)
+                            .map(|t| (Utc::now() - *t) >= interval)
+                            .unwrap_or(true);
+                        if should_log_skip {
+                            last_skip_check.insert(folder.clone(), Utc::now());
+                            let total_skipped = delta_tracker.record_skipped_bisync();
+                            if let Ok(mut st) = state.lock() {
+                                st.cloud_delta_skipped = total_skipped;
+                            }
+                        }
+                        continue;
+                    }
                     let cur_speed = {
                         let mut st = state.lock().unwrap();
                         if st.is_user_paused() {
@@ -491,7 +611,8 @@ pub async fn run_sync_orchestrator(
                     };
 
                     info!("Smart Sync [{}] syncing '{}'...", tier.label(), folder);
-                    let ok = sync_single_folder(&cfg_snap, &state, &ledger, &folder, cur_bw, cur_tr).await;
+                    let ok = sync_single_folder(&cfg_snap, &state, &ledger, &remote_types, &folder, cur_bw, cur_tr).await;
+                    last_skip_check.remove(&folder);
                     if ok {
                         failed_backoff.remove(&folder);
                     } else {
@@ -518,6 +639,13 @@ pub async fn run_sync_orchestrator(
                         if shutdown.load(Ordering::Relaxed) {
                             break;
                         }
+                        if can_skip_idle(folder) {
+                            let total_skipped = delta_tracker.record_skipped_bisync();
+                            if let Ok(mut st) = state.lock() {
+                                st.cloud_delta_skipped = total_skipped;
+                            }
+                            continue;
+                        }
                         let cur_speed = {
                             let mut st = state.lock().unwrap();
                             if st.is_user_paused() {
@@ -529,7 +657,7 @@ pub async fn run_sync_orchestrator(
                             warn!("Thermal Guard paused Scheduled Sync mid-cycle.");
                             break;
                         };
-                        sync_single_folder(&cfg_snap, &state, &ledger, folder, cur_bw, cur_tr)
+                        sync_single_folder(&cfg_snap, &state, &ledger, &remote_types, folder, cur_bw, cur_tr)
                             .await;
                     }
                     scheduled_last_run.insert(tier.name.clone(), Utc::now());
@@ -547,6 +675,7 @@ async fn handle_immediate_command(
     cfg: &AppConfig,
     state: &Arc<Mutex<RuntimeState>>,
     ledger: &Arc<Mutex<SmartActivityLedger>>,
+    remote_types: &HashMap<String, String>,
     cmd: SyncCommand,
 ) {
     let speed = {
@@ -597,7 +726,7 @@ async fn handle_immediate_command(
     }
 
     for folder in folders {
-        sync_single_folder(cfg, state, ledger, &folder, bwlimit, transfers).await;
+        sync_single_folder(cfg, state, ledger, remote_types, &folder, bwlimit, transfers).await;
     }
 }
 
@@ -605,6 +734,7 @@ pub async fn sync_single_folder(
     cfg: &AppConfig,
     state: &Arc<Mutex<RuntimeState>>,
     ledger: &Arc<Mutex<SmartActivityLedger>>,
+    remote_types: &HashMap<String, String>,
     folder_entry: &str,
     bwlimit: &str,
     transfers: u32,
@@ -620,12 +750,16 @@ pub async fn sync_single_folder(
     for (profile, rel_folder, local_path) in targets {
         if let Ok(mut st) = state.lock() {
             st.is_syncing = true;
-            st.active_sync_folder = Some(format!("{}:{}", profile.name, rel_folder));
+            st.active_sync_folder = Some(format!("{}:{}", profile.display_label(), rel_folder));
         }
 
         let rclone_cfg = cfg.rclone.clone();
         let ignores = cfg.bisync.ignore_patterns.clone();
         let rem_name = profile.name.clone();
+        let rem_type = remote_types
+            .get(&rem_name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
         let is_primary = rem_name.eq_ignore_ascii_case(&primary_name);
         let rel = rel_folder.clone();
         let lp = local_path.clone();
@@ -635,6 +769,7 @@ pub async fn sync_single_folder(
             let backend = RcloneBackend::new(rclone_cfg);
             backend.run_bisync_for_remote(
                 &rem_name,
+                &rem_type,
                 is_primary,
                 &lp,
                 &ignores,
@@ -691,7 +826,8 @@ pub async fn run_cli_sync_now(cfg: &AppConfig, tier_filter: &str) {
     } else {
         SyncCommand::SyncNamedTierNow(tier_filter.to_string())
     };
-    handle_immediate_command(cfg, &state, &ledger, cmd).await;
+    let empty_types = HashMap::new();
+    handle_immediate_command(cfg, &state, &ledger, &empty_types, cmd).await;
     if let Ok(mut g) = ledger.lock() {
         let _ = g.flush_if_dirty();
     };

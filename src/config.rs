@@ -167,6 +167,19 @@ pub struct RemoteProfile {
     pub offline_root: String,
 }
 
+impl RemoteProfile {
+    /// Human-friendly account/mount label (e.g. "Google_rahulraj" or "OneDrive_work"),
+    /// falling back to the internal `rclone.conf` remote name.
+    pub fn display_label(&self) -> String {
+        let vol = self.volume_name.trim();
+        if !vol.is_empty() && !vol.eq_ignore_ascii_case("CloudStream") {
+            vol.to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub rclone: RcloneConfig,
@@ -336,6 +349,15 @@ pub struct SmartSyncConfig {
     /// Optional per-folder Smart Tier overrides (e.g. "Documents/Active" = "tier0" | "tier1" | "tier2" | "tier3")
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_tiers: BTreeMap<String, String>,
+    /// Enable lightweight cursor-based Cloud Delta polling (OneDrive / Google Drive / Dropbox)
+    #[serde(default = "default_true")]
+    pub cloud_delta_enabled: bool,
+    /// Seconds between Cloud Delta cursor checks per active account (default: 120s)
+    #[serde(default = "default_delta_poll_secs")]
+    pub cloud_delta_poll_secs: u64,
+    /// Periodic full safety reconciliation interval (hours) when delta-skipping unchanged folders
+    #[serde(default = "default_safety_reconcile_hours")]
+    pub safety_reconcile_hours: u64,
 }
 
 impl SmartSyncConfig {
@@ -378,6 +400,12 @@ fn default_warm_hrs() -> i64 {
 fn default_cool_days() -> i64 {
     14
 }
+fn default_delta_poll_secs() -> u64 {
+    120
+}
+fn default_safety_reconcile_hours() -> u64 {
+    12
+}
 
 impl Default for SmartSyncConfig {
     fn default() -> Self {
@@ -391,6 +419,9 @@ impl Default for SmartSyncConfig {
             warm_window_hours: default_warm_hrs(),
             cool_window_days: default_cool_days(),
             pinned_tiers: BTreeMap::new(),
+            cloud_delta_enabled: true,
+            cloud_delta_poll_secs: default_delta_poll_secs(),
+            safety_reconcile_hours: default_safety_reconcile_hours(),
         }
     }
 }

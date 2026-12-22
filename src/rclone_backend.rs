@@ -393,6 +393,7 @@ impl RcloneBackend {
     pub fn run_bisync_for_remote(
         &self,
         remote_name: &str,
+        remote_type: &str,
         is_primary_remote: bool,
         local_path: &Path,
         ignore_patterns: &[String],
@@ -421,8 +422,15 @@ impl RcloneBackend {
             (remote_state_dir, remote_marker)
         };
 
+        // Write filters.txt ONLY if missing or contents actually changed (reduces SSD writes)
         let filter_path = state_dir.join("filters.txt");
-        fs::write(&filter_path, ignore_patterns.join("\n"))?;
+        let desired_filters = ignore_patterns.join("\n");
+        let needs_filter_write = fs::read_to_string(&filter_path)
+            .map(|cur| cur != desired_filters)
+            .unwrap_or(true);
+        if needs_filter_write {
+            fs::write(&filter_path, desired_filters)?;
+        }
         fs::create_dir_all(local_path)?;
 
         let remote_path = format!("{}:{}", remote_name, rel_folder);
@@ -449,8 +457,12 @@ impl RcloneBackend {
             "--log-file".into(),
             log_file.to_string_lossy().into_owned(),
             "--log-level".into(),
-            "INFO".into(),
+            "NOTICE".into(),
         ];
+
+        if crate::setup::backend_supports_fast_list(remote_type) {
+            args.push("--fast-list".into());
+        }
 
         if effective_bwlimit != "0" && !effective_bwlimit.is_empty() {
             args.push("--bwlimit".into());
@@ -498,7 +510,9 @@ impl RcloneBackend {
         assign_child_to_job(&child);
         let status = child.wait()?;
         if status.success() {
-            let _ = fs::write(&marker, chrono::Utc::now().to_rfc3339());
+            if !marker.exists() {
+                let _ = fs::write(&marker, chrono::Utc::now().to_rfc3339());
+            }
             info!("Bisync [{}] succeeded for '{}'", remote_name, rel_folder);
             Ok(())
         } else {
@@ -529,6 +543,7 @@ impl RcloneBackend {
             .fold(PathBuf::from(&bisync.offline_root), |acc, seg| acc.join(seg));
         self.run_bisync_for_remote(
             &self.cfg.remote_name,
+            "",
             true,
             &local_path,
             &bisync.ignore_patterns,

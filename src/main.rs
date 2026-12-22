@@ -1,4 +1,5 @@
 mod cfapi;
+mod cloud_delta;
 mod config;
 mod gui;
 mod ipc;
@@ -824,10 +825,19 @@ fn main() -> Result<()> {
                 bg_shutdown.clone(),
             ));
 
+            let delta_tracker = cloud_delta::CloudDeltaTracker::new();
+            rt.spawn(cloud_delta::spawn_cloud_delta_watcher(
+                bg_cfg.clone(),
+                bg_state.clone(),
+                delta_tracker.clone(),
+                bg_shutdown.clone(),
+            ));
+
             rt.spawn(scheduler::run_sync_orchestrator(
                 bg_cfg.clone(),
                 bg_state.clone(),
                 bg_ledger.clone(),
+                delta_tracker,
                 cmd_rx,
                 bg_shutdown.clone(),
             ));

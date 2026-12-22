@@ -693,6 +693,192 @@ pub fn friendly_provider_name(rclone_type: &str) -> String {
     }
 }
 
+/// Short human prefix for standardized `<Provider>_<account>` labels (e.g. `Google_rahulraj`).
+pub fn short_provider_prefix(rclone_type: &str) -> String {
+    match rclone_type.to_ascii_lowercase().as_str() {
+        "drive" | "google cloud storage" | "gcs" => "Google".into(),
+        "onedrive" => "OneDrive".into(),
+        "dropbox" => "Dropbox".into(),
+        "box" => "Box".into(),
+        "pcloud" => "pCloud".into(),
+        "mega" => "MEGA".into(),
+        "webdav" => "WebDAV".into(),
+        "s3" => "S3".into(),
+        "b2" => "B2".into(),
+        "sftp" => "SFTP".into(),
+        "smb" => "SMB".into(),
+        "azureblob" => "Azure".into(),
+        other => {
+            let t = other.trim();
+            let mut chars = t.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Cloud".into(),
+            }
+        }
+    }
+}
+
+/// Extracts a clean filesystem/mount-safe handle from an email or username (substring before `@`).
+pub fn sanitize_handle(raw: &str) -> String {
+    let local = raw.trim().split('@').next().unwrap_or("").trim();
+    let mut out = String::with_capacity(local.len().min(24));
+    for c in local.chars() {
+        if out.len() >= 24 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else if c.is_whitespace() || c == '.' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+        }
+    }
+    out.trim_matches(|c| c == '_' || c == '-').to_string()
+}
+
+/// Suggests a standardized `<Provider>_<handle>` account name (e.g. `Google_rahulraj`).
+pub fn suggested_account_name(provider_type: &str, handle_opt: Option<&str>) -> String {
+    let prefix = short_provider_prefix(provider_type);
+    if let Some(h) = handle_opt {
+        let clean = sanitize_handle(h);
+        if !clean.is_empty() {
+            let pref_tag = format!("{}_", prefix.to_ascii_lowercase());
+            if clean.to_ascii_lowercase().starts_with(&pref_tag) {
+                return clean;
+            }
+            return format!("{}_{}", prefix, clean);
+        }
+    }
+    format!("{}_account", prefix)
+}
+
+/// Formats a sensible default drive/mount display label for an existing or new remote.
+pub fn format_default_volume_name(
+    remote_name: &str,
+    provider_type: &str,
+    handle_opt: Option<&str>,
+) -> String {
+    if let Some(h) = handle_opt {
+        if !sanitize_handle(h).is_empty() {
+            return suggested_account_name(provider_type, Some(h));
+        }
+    }
+    let trimmed = remote_name.trim();
+    if trimmed.contains('_') || trimmed.contains('-') {
+        return trimmed.to_string();
+    }
+    let prefix = short_provider_prefix(provider_type);
+    if trimmed.eq_ignore_ascii_case(&prefix) {
+        return prefix;
+    }
+    suggested_account_name(provider_type, Some(trimmed))
+}
+
+/// Returns true when the rclone backend supports single-request recursive listings (`--fast-list`).
+pub fn backend_supports_fast_list(rclone_type: &str) -> bool {
+    matches!(
+        rclone_type.to_ascii_lowercase().as_str(),
+        "drive" | "s3" | "b2" | "google cloud storage" | "gcs" | "azureblob" | "pcloud"
+    )
+}
+
+/// Best-effort lookup of the signed-in account handle (email prefix or username) for suggesting
+/// names like `Google_rahulraj`. Never logs tokens and returns `None` quietly on any error.
+pub fn detect_account_handle(
+    bin: &str,
+    config_path: &str,
+    remote_name: &str,
+    provider_type: &str,
+) -> Option<String> {
+    let out = new_rclone_cmd(bin, config_path)
+        .args(["config", "dump"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dump: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let entry = dump.get(remote_name)?;
+    let ptype = provider_type.to_ascii_lowercase();
+
+    if matches!(ptype.as_str(), "mega" | "webdav" | "sftp" | "smb" | "ftp") {
+        let user = entry.get("user")?.as_str()?;
+        let clean = sanitize_handle(user);
+        return if clean.is_empty() { None } else { Some(clean) };
+    }
+
+    let token_str = entry.get("token")?.as_str()?;
+    let token_json: serde_json::Value = serde_json::from_str(token_str).ok()?;
+    let access_token = token_json.get("access_token")?.as_str()?.trim();
+    if access_token.is_empty() {
+        return None;
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent(format!("CloudStream/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+
+    match ptype.as_str() {
+        "drive" => {
+            let v: serde_json::Value = client
+                .get("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)")
+                .bearer_auth(access_token)
+                .send()
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .ok()?;
+            let raw = v["user"]["emailAddress"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| v["user"]["displayName"].as_str())?;
+            let clean = sanitize_handle(raw);
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        "onedrive" => {
+            let v: serde_json::Value = client
+                .get("https://graph.microsoft.com/v1.0/me?$select=userPrincipalName,mail,displayName")
+                .bearer_auth(access_token)
+                .send()
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .ok()?;
+            let raw = v["mail"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| v["userPrincipalName"].as_str().filter(|s| !s.trim().is_empty()))
+                .or_else(|| v["displayName"].as_str())?;
+            let clean = sanitize_handle(raw);
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        "dropbox" => {
+            let v: serde_json::Value = client
+                .post("https://api.dropboxapi.com/2/users/get_current_account")
+                .bearer_auth(access_token)
+                .send()
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .ok()?;
+            let raw = v["email"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| v["name"]["display_name"].as_str())?;
+            let clean = sanitize_handle(raw);
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        _ => None,
+    }
+}
+
 /// Returns the Win32 `GetLogicalDrives()` bitmask in nanoseconds with zero filesystem or WinFsp I/O.
 #[cfg(windows)]
 pub fn logical_drives_bitmask() -> u32 {
@@ -2188,5 +2374,34 @@ mod tests {
         assert_eq!(cfg.bisync.tiers[0].folders, vec!["SharedDocs", "SharedAll"]);
         assert!(cfg.smart_sync.pinned_tier_key("WorkDrive").is_none());
         assert_eq!(cfg.assigned_remote_for("SharedAll"), "*");
+    }
+
+    #[test]
+    fn provider_account_naming_and_fast_list() {
+        assert_eq!(
+            suggested_account_name("drive", Some("rahulraj@gmail.com")),
+            "Google_rahulraj"
+        );
+        assert_eq!(
+            suggested_account_name("mega", Some("alice.work@example.com")),
+            "MEGA_alice_work"
+        );
+        assert_eq!(
+            suggested_account_name("drive", Some("Google_personal")),
+            "Google_personal"
+        );
+        assert_eq!(suggested_account_name("drive", None), "Google_account");
+        assert_eq!(
+            format_default_volume_name("onedrive", "onedrive", None),
+            "OneDrive"
+        );
+        assert_eq!(
+            format_default_volume_name("Google_rahulraj", "drive", None),
+            "Google_rahulraj"
+        );
+        assert!(backend_supports_fast_list("drive"));
+        assert!(backend_supports_fast_list("s3"));
+        assert!(!backend_supports_fast_list("onedrive"));
+        assert!(!backend_supports_fast_list("sftp"));
     }
 }

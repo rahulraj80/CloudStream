@@ -87,6 +87,7 @@ pub enum UiAction {
         folder: String,
         remote_target: String,
     },
+    SetCloudDeltaEnabled(bool),
     SetTheme(ThemePreference),
     SaveAppSettings(AppConfig),
     ReloadEngines,
@@ -572,6 +573,31 @@ fn apply_action(
             }
             resp
         }
+        UiAction::SetCloudDeltaEnabled(enabled) => {
+            {
+                let mut c = cfg.lock().unwrap();
+                c.smart_sync.cloud_delta_enabled = enabled;
+            }
+            if let Ok(mut st) = state.lock() {
+                if !enabled {
+                    st.cloud_delta_active_remotes.clear();
+                }
+                st.push_log(if enabled {
+                    "Cloud Change Alerts (Delta Watch) enabled."
+                } else {
+                    "Cloud Change Alerts (Delta Watch) disabled."
+                });
+            }
+            let mut resp = persist_config(cfg, cfg_path, state);
+            if resp.ok {
+                resp.message = if enabled {
+                    "Cloud Change Alerts (Delta Watch) enabled.".into()
+                } else {
+                    "Cloud Change Alerts (Delta Watch) disabled.".into()
+                };
+            }
+            resp
+        }
         UiAction::SetTheme(theme) => {
             {
                 let mut c = cfg.lock().unwrap();
@@ -710,12 +736,25 @@ fn apply_action(
         UiAction::SaveAppSettings(new_cfg) => {
             let reload_needed = {
                 let mut c = cfg.lock().unwrap();
+                let mut any_vol_changed = false;
+                for nr in &new_cfg.remotes {
+                    if let Some(cur) = c
+                        .remotes
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(&nr.name))
+                    {
+                        if cur.volume_name != nr.volume_name {
+                            any_vol_changed = true;
+                        }
+                    }
+                }
                 let need_reload = c.rclone.binary_path != new_cfg.rclone.binary_path
                     || c.rclone.config_path != new_cfg.rclone.config_path
                     || c.rclone.rcd_port != new_cfg.rclone.rcd_port
                     || c.winfsp.enabled != new_cfg.winfsp.enabled
                     || c.winfsp.drive_letter != new_cfg.winfsp.drive_letter
                     || c.winfsp.volume_name != new_cfg.winfsp.volume_name
+                    || any_vol_changed
                     || c.winfsp.network_mode != new_cfg.winfsp.network_mode
                     || c.winfsp.vfs_cache_max_size != new_cfg.winfsp.vfs_cache_max_size
                     || c.winfsp.vfs_cache_max_age != new_cfg.winfsp.vfs_cache_max_age
@@ -729,6 +768,7 @@ fn apply_action(
                 // Preserve live schedule/tiers/performance/thermal-policy owned by dedicated tabs,
                 // and preserve current primary remote identity managed by Setup & Accounts.
                 let cur_primary_name = c.rclone.remote_name.clone();
+                let old_primary_vol = c.winfsp.volume_name.clone();
                 c.rclone = new_cfg.rclone;
                 if !cur_primary_name.is_empty() {
                     c.rclone.remote_name = cur_primary_name;
@@ -740,24 +780,45 @@ fn apply_action(
                 c.cfapi.upload_debounce_secs = new_cfg.cfapi.upload_debounce_secs.max(2);
                 c.bisync.enabled = new_cfg.bisync.enabled;
                 c.bisync.offline_root = new_cfg.bisync.offline_root;
+                c.smart_sync.cloud_delta_enabled = new_cfg.smart_sync.cloud_delta_enabled;
+                c.smart_sync.cloud_delta_poll_secs = new_cfg.smart_sync.cloud_delta_poll_secs.clamp(30, 600);
+                c.smart_sync.safety_reconcile_hours = new_cfg.smart_sync.safety_reconcile_hours.clamp(1, 72);
                 c.thermal.drive_index = new_cfg.thermal.drive_index;
                 c.thermal.poll_interval_secs = new_cfg.thermal.poll_interval_secs.max(3);
                 c.thermal.max_composite_temp_c = new_cfg.thermal.max_composite_temp_c.clamp(45, 85);
 
+                // Sync customizable mount/display names for ALL connected accounts!
+                for nr in &new_cfg.remotes {
+                    let trimmed = nr.volume_name.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(cur) = c
+                        .remotes
+                        .iter_mut()
+                        .find(|r| r.name.eq_ignore_ascii_case(&nr.name))
+                    {
+                        cur.volume_name = trimmed.to_string();
+                    }
+                }
+
                 // Keep primary remote profile (remotes[0]) in sync so normalize_remotes() never reverts Settings edits!
                 let p_mount_enabled = c.winfsp.enabled;
                 let p_drive_letter = c.winfsp.drive_letter.trim().to_string();
-                let p_volume_name = c.winfsp.volume_name.trim().to_string();
+                let p_winfsp_vol = c.winfsp.volume_name.trim().to_string();
                 let p_cfapi_enabled = c.cfapi.enabled;
                 let p_cfapi_root = c.cfapi.sync_root_path.trim().to_string();
                 let p_offline_root = c.bisync.offline_root.trim().to_string();
+                let mut resolved_primary_vol = p_winfsp_vol.clone();
                 if let Some(primary) = c.remotes.first_mut() {
                     primary.mount_enabled = p_mount_enabled;
                     if !p_drive_letter.is_empty() {
                         primary.mount_target = p_drive_letter;
                     }
-                    if !p_volume_name.is_empty() {
-                        primary.volume_name = p_volume_name;
+                    if p_winfsp_vol != old_primary_vol && !p_winfsp_vol.is_empty() {
+                        primary.volume_name = p_winfsp_vol;
+                    } else if !primary.volume_name.trim().is_empty() {
+                        resolved_primary_vol = primary.volume_name.clone();
                     }
                     primary.cfapi_enabled = p_cfapi_enabled;
                     if !p_cfapi_root.is_empty() {
@@ -766,6 +827,9 @@ fn apply_action(
                     if !p_offline_root.is_empty() {
                         primary.offline_root = p_offline_root;
                     }
+                }
+                if !resolved_primary_vol.is_empty() {
+                    c.winfsp.volume_name = resolved_primary_vol;
                 }
                 need_reload
             };

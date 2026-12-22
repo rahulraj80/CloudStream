@@ -201,7 +201,11 @@ enum SetupBgEvent {
     UpdateLoginDone { name: String, result: Result<String, String> },
     DeleteRemoteDone { name: String, result: Result<(), String> },
     WizardStep(Result<WizardPrompt, String>),
-    WizardAuthVerified { name: String, result: Result<String, String> },
+    WizardAuthVerified {
+        name: String,
+        detected_handle: Option<String>,
+        result: Result<String, String>,
+    },
     BrowseDirsDone {
         remote: String,
         subpath: String,
@@ -240,6 +244,7 @@ struct SetupUiState {
     bg_cancel_pid: Arc<Mutex<Option<u32>>>,
     // Add / Wizard state
     add_remote_name: String,
+    add_name_user_edited: bool,
     add_provider_type: String,
     add_provider_label: String,
     provider_search: String,
@@ -366,24 +371,24 @@ fn build_demo_snapshot() -> UiSnapshot {
     cfg.winfsp.vfs_cache_max_size = "1G".into();
     cfg.remotes = vec![
         RemoteProfile {
-            name: "onedrive".into(),
+            name: "OneDrive_alex".into(),
             sync_enabled: true,
             mount_enabled: true,
             mount_target: "O:".into(),
-            volume_name: "CloudStream (OneDrive)".into(),
+            volume_name: "OneDrive_alex".into(),
             cfapi_enabled: true,
             cfapi_sync_root: r"C:\Users\Alex\CloudStream".into(),
             offline_root: r"C:\Users\Alex\CloudStream_Offline".into(),
         },
         RemoteProfile {
-            name: "gdrive".into(),
+            name: "Google_alex".into(),
             sync_enabled: true,
             mount_enabled: true,
             mount_target: "G:".into(),
-            volume_name: "CloudStream (Google Drive)".into(),
+            volume_name: "Google_alex".into(),
             cfapi_enabled: true,
-            cfapi_sync_root: r"C:\Users\Alex\CloudStream - gdrive".into(),
-            offline_root: r"C:\Users\Alex\CloudStream_Offline_gdrive".into(),
+            cfapi_sync_root: r"C:\Users\Alex\CloudStream - Google_alex".into(),
+            offline_root: r"C:\Users\Alex\CloudStream_Offline_Google_alex".into(),
         },
     ];
     cfg.bisync.tiers = vec![
@@ -414,13 +419,16 @@ fn build_demo_snapshot() -> UiSnapshot {
     st.winfsp_mounted = true;
     st.cfapi_connected = true;
     st.active_mounts = vec![
-        ("onedrive".into(), "O:".into()),
-        ("gdrive".into(), "G:".into()),
+        ("OneDrive_alex".into(), "O:".into()),
+        ("Google_alex".into(), "G:".into()),
     ];
     st.active_cfapi_roots = vec![
-        ("onedrive".into(), r"C:\Users\Alex\CloudStream".into()),
-        ("gdrive".into(), r"C:\Users\Alex\CloudStream - gdrive".into()),
+        ("OneDrive_alex".into(), r"C:\Users\Alex\CloudStream".into()),
+        ("Google_alex".into(), r"C:\Users\Alex\CloudStream - Google_alex".into()),
     ];
+    st.cloud_delta_active_remotes = vec!["onedrive_alex".into(), "google_alex".into()];
+    st.cloud_delta_skipped = 18;
+    st.cloud_delta_triggers = 3;
     st.live_read_mb_s = 1.4;
     st.live_write_mb_s = 0.6;
     st.latest_thermal = Some(SsdThermalReading {
@@ -559,14 +567,14 @@ pub fn launch_gui(
     let detected_remotes = if demo_mode {
         vec![
             DetectedRemote {
-                name: "onedrive".into(),
+                name: "OneDrive_alex".into(),
                 remote_type: "onedrive".into(),
                 source: "file".into(),
                 description: "Personal OneDrive".into(),
                 has_auth: true,
             },
             DetectedRemote {
-                name: "gdrive".into(),
+                name: "Google_alex".into(),
                 remote_type: "drive".into(),
                 source: "file".into(),
                 description: "Google Drive".into(),
@@ -579,11 +587,11 @@ pub fn launch_gui(
     let mut remote_test_status = BTreeMap::new();
     if demo_mode {
         remote_test_status.insert(
-            "onedrive".into(),
+            "OneDrive_alex".into(),
             (true, "Connected · 443.8 GB / 1.12 TB used (39%)".into()),
         );
         remote_test_status.insert(
-            "gdrive".into(),
+            "Google_alex".into(),
             (true, "Connected · 18.4 GB / 100.0 GB used (18%)".into()),
         );
     }
@@ -709,7 +717,8 @@ pub fn launch_gui(
                     bg_rx: None,
                     bg_busy_label: None,
                     bg_cancel_pid: Arc::new(Mutex::new(None)),
-                    add_remote_name: if demo_mode { "mega".into() } else { "gdrive".into() },
+                    add_remote_name: if demo_mode { "MEGA_alex".into() } else { "Google_account".into() },
+                    add_name_user_edited: false,
                     add_provider_type: if demo_mode { "mega".into() } else { "drive".into() },
                     add_provider_label: if demo_mode { "MEGA".into() } else { "Google Drive".into() },
                     provider_search: String::new(),
@@ -1661,7 +1670,11 @@ impl CloudStreamGui {
                                 .inner_margin(egui::Margin::same(11.0))
                                 .show(&mut cols[c_idx], |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&rem.name).size(14.0).strong().color(p.text_primary));
+                                        let disp_lbl = rem.display_label();
+                                        ui.label(RichText::new(&disp_lbl).size(14.0).strong().color(p.text_primary));
+                                        if !disp_lbl.eq_ignore_ascii_case(&rem.name) {
+                                            ui.label(RichText::new(format!("({})", rem.name)).size(11.0).color(p.text_muted));
+                                        }
                                         if rem.mount_enabled {
                                             let has_err = st.mount_errors.contains_key(&rem.name);
                                             let col = if is_mounted {
@@ -1833,15 +1846,17 @@ impl CloudStreamGui {
                         self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
                     }
                     // Keep Step 3 default nickname collision-free
-                    let cur_name = self.setup_ui.add_remote_name.clone();
-                    if self
-                        .setup_ui
-                        .detected_remotes
-                        .iter()
-                        .any(|r| r.name.eq_ignore_ascii_case(cur_name.trim()))
-                    {
-                        self.setup_ui.add_remote_name =
-                            self.pick_unique_nickname(&self.setup_ui.add_provider_type);
+                    if !self.setup_ui.add_name_user_edited {
+                        let cur_name = self.setup_ui.add_remote_name.clone();
+                        if self
+                            .setup_ui
+                            .detected_remotes
+                            .iter()
+                            .any(|r| r.name.eq_ignore_ascii_case(cur_name.trim()))
+                        {
+                            let sugg = setup::suggested_account_name(&self.setup_ui.add_provider_type, None);
+                            self.setup_ui.add_remote_name = self.pick_unique_nickname(&sugg);
+                        }
                     }
                     // Keep Step 3 default form values seeded
                     if self.setup_ui.add_form_values.is_empty() {
@@ -2088,6 +2103,8 @@ impl CloudStreamGui {
                                 let bin = self.setup_ui.prereq.rclone_path.clone();
                                 let conf = self.snap.config.rclone.config_path.clone();
                                 let rem_name = self.setup_ui.wizard_remote_name.clone();
+                                let ptype = self.setup_ui.wizard_provider_type.clone();
+                                let is_reconnect = self.setup_ui.wizard_is_reconnect;
                                 self.setup_ui.wizard_prompt = None;
                                 let (tx, rx) = channel();
                                 self.setup_ui.bg_rx = Some(rx);
@@ -2095,7 +2112,16 @@ impl CloudStreamGui {
                                 std::thread::spawn(move || {
                                     let res = setup::test_remote_quota(&bin, &conf, &rem_name)
                                         .map_err(|e| e.to_string());
-                                    let _ = tx.send(SetupBgEvent::WizardAuthVerified { name: rem_name, result: res });
+                                    let detected_handle = if res.is_ok() && !is_reconnect {
+                                        setup::detect_account_handle(&bin, &conf, &rem_name, &ptype)
+                                    } else {
+                                        None
+                                    };
+                                    let _ = tx.send(SetupBgEvent::WizardAuthVerified {
+                                        name: rem_name,
+                                        detected_handle,
+                                        result: res,
+                                    });
                                 });
                             } else {
                                 let default_ans = prompt
@@ -2115,11 +2141,16 @@ impl CloudStreamGui {
                         }
                     }
                 }
-                SetupBgEvent::WizardAuthVerified { name, result } => {
+                SetupBgEvent::WizardAuthVerified {
+                    name,
+                    detected_handle,
+                    result,
+                } => {
                     self.setup_ui.bg_rx = None;
                     self.setup_ui.bg_busy_label = None;
                     let was_reconnect = self.setup_ui.wizard_is_reconnect;
                     let ptype = self.setup_ui.wizard_provider_type.clone();
+                    let user_edited = self.setup_ui.add_name_user_edited;
                     match result {
                         Ok(summary) => {
                             self.setup_ui.wizard_active = false;
@@ -2127,8 +2158,15 @@ impl CloudStreamGui {
                             self.setup_ui.wizard_prompt = None;
                             self.setup_ui.wizard_answer.clear();
                             self.setup_ui.add_form_values.clear();
+                            self.setup_ui.add_name_user_edited = false;
                             self.setup_ui.remote_test_status.insert(name.clone(), (true, summary.clone()));
-                            self.ensure_remote_profile_exists(&name, &ptype);
+                            let suggested_vol = if !was_reconnect && !user_edited && detected_handle.is_some() {
+                                setup::suggested_account_name(&ptype, detected_handle.as_deref())
+                            } else {
+                                setup::format_default_volume_name(&name, &ptype, None)
+                            };
+                            let display_name = suggested_vol.clone();
+                            self.ensure_remote_profile_exists(&name, &ptype, Some(suggested_vol));
                             let draft = self.setup_ui.remotes_draft.clone();
                             self.setup_ui.remotes_dirty = false;
                             self.dispatch(UiAction::SaveRemotesAndReload { remotes: draft }, false);
@@ -2136,9 +2174,9 @@ impl CloudStreamGui {
                             self.set_toast(
                                 ToastKind::Success,
                                 if was_reconnect {
-                                    format!("Reconnected '{}' — {}", name, summary)
+                                    format!("Reconnected '{}' — {}", display_name, summary)
                                 } else {
-                                    format!("Connected '{}' — {}", name, summary)
+                                    format!("Connected '{}' — {}", display_name, summary)
                                 },
                             );
                         }
@@ -2282,9 +2320,9 @@ impl CloudStreamGui {
                     mount_enabled: self.setup_ui.prereq.mount_driver_installed,
                     mount_target: next_drive,
                     volume_name: if is_first {
-                        "CloudStream".into()
+                        setup::format_default_volume_name(&d.name, &d.remote_type, None)
                     } else {
-                        setup::friendly_provider_name(&d.remote_type)
+                        setup::format_default_volume_name(&d.name, &d.remote_type, None)
                     },
                     cfapi_enabled: cfg!(windows) && is_first,
                     cfapi_sync_root: if is_first {
@@ -2306,7 +2344,12 @@ impl CloudStreamGui {
         added_new_auth
     }
 
-    fn ensure_remote_profile_exists(&mut self, name: &str, provider_type: &str) {
+    fn ensure_remote_profile_exists(
+        &mut self,
+        name: &str,
+        provider_type: &str,
+        preferred_vol: Option<String>,
+    ) {
         if self
             .setup_ui
             .remotes_draft
@@ -2328,16 +2371,15 @@ impl CloudStreamGui {
             &self.snap.config.bisync.offline_root,
             &self.snap.config.cfapi.sync_root_path,
         );
+        let vol = preferred_vol
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| setup::format_default_volume_name(name, provider_type, None));
         self.setup_ui.remotes_draft.push(RemoteProfile {
             name: name.to_string(),
             sync_enabled: true,
             mount_enabled: self.setup_ui.prereq.mount_driver_installed,
             mount_target: next_drive,
-            volume_name: if is_first {
-                "CloudStream".into()
-            } else {
-                setup::friendly_provider_name(provider_type)
-            },
+            volume_name: vol,
             cfapi_enabled: cfg!(windows) && is_first,
             cfapi_sync_root: if is_first {
                 self.snap.config.cfapi.sync_root_path.clone()
@@ -2835,6 +2877,7 @@ impl CloudStreamGui {
                     let is_mounted = active_mounts
                         .iter()
                         .any(|(n, _)| n.eq_ignore_ascii_case(&d.name));
+                    #[cfg(windows)]
                     let is_cfapi = active_cfapi
                         .iter()
                         .any(|(n, _)| n.eq_ignore_ascii_case(&d.name));
@@ -2847,7 +2890,14 @@ impl CloudStreamGui {
                         .show(ui, |ui| {
                             // Top row: account identity + actions (never overlaps quota!)
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&d.name).size(14.5).strong().color(p.text_primary));
+                                let disp_name = prof_idx
+                                    .and_then(|pi| self.setup_ui.remotes_draft.get(pi))
+                                    .map(|r| r.display_label())
+                                    .unwrap_or_else(|| setup::format_default_volume_name(&d.name, &d.remote_type, None));
+                                ui.label(RichText::new(&disp_name).size(14.5).strong().color(p.text_primary));
+                                if !disp_name.eq_ignore_ascii_case(&d.name) {
+                                    ui.label(RichText::new(format!("({})", d.name)).size(11.5).color(p.text_muted));
+                                }
                                 pill(ui, &setup::friendly_provider_name(&d.remote_type), p.accent_cyan, p.is_dark);
                                 if is_primary {
                                     pill(ui, "Primary", p.accent_emerald, p.is_dark);
@@ -3536,10 +3586,12 @@ impl CloudStreamGui {
                         }
                     }
                 });
-                if let Some((ptype, plabel, suggested)) = picked_provider {
+                if let Some((ptype, plabel, _suggested)) = picked_provider {
                     self.setup_ui.add_provider_type = ptype.clone();
                     self.setup_ui.add_provider_label = plabel;
-                    self.setup_ui.add_remote_name = self.pick_unique_nickname(&suggested);
+                    self.setup_ui.add_name_user_edited = false;
+                    let sugg = setup::suggested_account_name(&ptype, None);
+                    self.setup_ui.add_remote_name = self.pick_unique_nickname(&sugg);
                     self.seed_add_form_defaults(&ptype);
                     self.setup_ui.show_custom_oauth = false;
                 }
@@ -3588,6 +3640,18 @@ impl CloudStreamGui {
                                                     .hint_text(&spec.hint)
                                                     .desired_width(290.0),
                                             );
+                                            if resp.changed()
+                                                && spec.key.eq_ignore_ascii_case("user")
+                                                && !self.setup_ui.add_name_user_edited
+                                            {
+                                                let handle = val.trim();
+                                                let sugg = if handle.is_empty() {
+                                                    setup::suggested_account_name(&self.setup_ui.add_provider_type, None)
+                                                } else {
+                                                    setup::suggested_account_name(&self.setup_ui.add_provider_type, Some(handle))
+                                                };
+                                                self.setup_ui.add_remote_name = self.pick_unique_nickname(&sugg);
+                                            }
                                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                                 submit_create = true;
                                             }
@@ -3660,12 +3724,17 @@ impl CloudStreamGui {
                 let can_submit = !is_busy && !clean_nick.is_empty() && !nick_exists && !missing_required;
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Account Nickname:").strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.setup_ui.add_remote_name)
-                            .hint_text("e.g. gdrive or mega")
-                            .desired_width(160.0),
-                    );
+                    ui.label(RichText::new("Account / Mount Name:").strong());
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.setup_ui.add_remote_name)
+                                .hint_text("e.g. Google_rahulraj")
+                                .desired_width(185.0),
+                        )
+                        .changed()
+                    {
+                        self.setup_ui.add_name_user_edited = true;
+                    }
                     let action_lbl = if cur_is_oauth {
                         format!("Sign In & Connect {}", self.setup_ui.add_provider_label)
                     } else {
@@ -3851,7 +3920,9 @@ impl CloudStreamGui {
                     if let Some((pref, desc)) = picked_cat {
                         self.setup_ui.add_provider_type = pref.clone();
                         self.setup_ui.add_provider_label = desc;
-                        self.setup_ui.add_remote_name = self.pick_unique_nickname(&pref);
+                        self.setup_ui.add_name_user_edited = false;
+                        let sugg = setup::suggested_account_name(&pref, None);
+                        self.setup_ui.add_remote_name = self.pick_unique_nickname(&sugg);
                         self.seed_add_form_defaults(&pref);
                         self.setup_ui.show_custom_oauth = false;
                     }
@@ -4126,6 +4197,36 @@ impl CloudStreamGui {
                     && mapping_mode != FolderMappingMode::MirrorAll
                 {
                     self.dispatch(UiAction::SetFolderMappingMode(FolderMappingMode::MirrorAll), true);
+                }
+            });
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut delta_on = self.snap.config.smart_sync.cloud_delta_enabled;
+                if ui
+                    .checkbox(&mut delta_on, "Cloud Change Alerts (Delta Watch)")
+                    .on_hover_text("Polls OneDrive / Google Drive / Dropbox cursor APIs (~1 KB every 2 min) to pull cloud edits quickly and skip redundant bisync scans when nothing changed.")
+                    .changed()
+                {
+                    self.dispatch(UiAction::SetCloudDeltaEnabled(delta_on), true);
+                }
+                if self.snap.config.smart_sync.cloud_delta_enabled {
+                    let active = &self.snap.state.cloud_delta_active_remotes;
+                    let skipped = self.snap.state.cloud_delta_skipped;
+                    let triggers = self.snap.state.cloud_delta_triggers;
+                    if !active.is_empty() {
+                        let mut txt = format!(
+                            "Delta Active ({}) · {} idle scan{} skipped",
+                            active.join(", "),
+                            skipped,
+                            if skipped == 1 { "" } else { "s" }
+                        );
+                        if triggers > 0 {
+                            txt.push_str(&format!(" · {} cloud pull{}", triggers, if triggers == 1 { "" } else { "s" }));
+                        }
+                        pill(ui, &txt, p.accent_emerald, p.is_dark);
+                    } else {
+                        pill(ui, "Delta Initializing...", p.accent_amber, p.is_dark);
+                    }
                 }
             });
             ui.add_space(5.0);
@@ -4412,17 +4513,26 @@ impl CloudStreamGui {
                         req_browse_subpath = Some((browse_target, String::new()));
                     }
                 }
+                let label_for_remote = |rn: &str| -> String {
+                    cfg_snap
+                        .remotes
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(rn))
+                        .map(|r| r.display_label())
+                        .unwrap_or_else(|| rn.to_string())
+                };
                 let rem_disp = if self.new_folder_remote == "*" {
                     "All Remotes (Mirror)".to_string()
                 } else {
-                    self.new_folder_remote.clone()
+                    label_for_remote(&self.new_folder_remote)
                 };
                 egui::ComboBox::from_id_salt("remote_select_add")
                     .selected_text(rem_disp)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.new_folder_remote, "*".into(), "All Remotes (Mirror)");
                         for rn in &remote_names {
-                            ui.selectable_value(&mut self.new_folder_remote, rn.clone(), rn.clone());
+                            let lbl = label_for_remote(rn);
+                            ui.selectable_value(&mut self.new_folder_remote, rn.clone(), lbl);
                         }
                     });
                 match mode {
@@ -5171,6 +5281,9 @@ impl CloudStreamGui {
                         ui.add_space(12.0);
                         ui.label(RichText::new("Volume Name:").color(p.text_muted));
                         if ui.add(egui::TextEdit::singleline(&mut self.settings_draft.winfsp.volume_name).desired_width(160.0)).changed() {
+                            if let Some(first) = self.settings_draft.remotes.first_mut() {
+                                first.volume_name = self.settings_draft.winfsp.volume_name.clone();
+                            }
                             self.settings_dirty = true;
                         }
                     });
@@ -5211,6 +5324,50 @@ impl CloudStreamGui {
                     });
                     ui.end_row();
                 });
+
+            if !self.settings_draft.remotes.is_empty() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Account & Mount Names").size(13.5).strong());
+                ui.label(
+                    RichText::new("Customize how each linked account appears in File Explorer and CloudStream (e.g. Google_rahulraj, OneDrive_work). Saving reloads mounts live.")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("settings_account_names_grid")
+                    .num_columns(3)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Account ID").size(11.5).strong().color(p.text_muted));
+                        ui.label(RichText::new("Drive").size(11.5).strong().color(p.text_muted));
+                        ui.label(RichText::new("Mount / Display Name").size(11.5).strong().color(p.text_muted));
+                        ui.end_row();
+                        let mut first_vol_updated: Option<String> = None;
+                        for (idx, rem) in self.settings_draft.remotes.iter_mut().enumerate() {
+                            ui.label(RichText::new(&rem.name).monospace().size(11.5).color(p.text_secondary));
+                            ui.label(RichText::new(&rem.mount_target).size(11.5).color(p.text_muted));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rem.volume_name)
+                                        .hint_text("e.g. Google_rahulraj")
+                                        .desired_width(220.0),
+                                )
+                                .changed()
+                            {
+                                if idx == 0 {
+                                    first_vol_updated = Some(rem.volume_name.clone());
+                                }
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+                        }
+                        if let Some(v) = first_vol_updated {
+                            self.settings_draft.winfsp.volume_name = v;
+                        }
+                    });
+            }
         });
 
         ui.add_space(10.0);
@@ -5237,6 +5394,42 @@ impl CloudStreamGui {
                 {
                     self.settings_dirty = true;
                 }
+
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings_draft.smart_sync.cloud_delta_enabled,
+                        "Cloud Change Alerts (OneDrive / Google Drive / Dropbox)",
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Poll every:").size(11.5).color(p.text_muted));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.settings_draft.smart_sync.cloud_delta_poll_secs)
+                                .range(30..=600)
+                                .suffix("s"),
+                        )
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Safety full check:").size(11.5).color(p.text_muted));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.settings_draft.smart_sync.safety_reconcile_hours)
+                                .range(1..=72)
+                                .suffix("h"),
+                        )
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                });
 
                 if cfg!(windows) {
                     ui.add_space(10.0);
