@@ -232,8 +232,14 @@ fn main() -> Result<()> {
 
         Commands::Temp => {
             let cfg = AppConfig::load_or_create(&cfg_path)?;
+            println!("Monitor Method : {}", cfg.thermal.monitor_method.label());
             match thermal::read_ssd_thermal(&cfg.thermal) {
                 Ok(r) => {
+                    if let (Some(ref m), Some(ref b)) = (&r.drive_model, &r.drive_bus) {
+                        println!("Drive          : {} ({})", m, b);
+                    } else if let Some(info) = thermal::detect_drive_info(cfg.thermal.drive_index) {
+                        println!("Drive          : {} ({})", info.model, info.bus_type);
+                    }
                     println!("{}", r.summary_line());
                     println!("Sensors (°C)   : {:?}", r.sensors_c);
                     if let (Some(w), Some(c)) = (r.warning_threshold_c, r.critical_threshold_c) {
@@ -243,7 +249,7 @@ fn main() -> Result<()> {
                         (r.power_on_hours, r.unsafe_shutdowns, r.media_errors)
                     {
                         println!(
-                            "NVMe Counters  : PowerOn={}h | UnsafeShutdowns={} | MediaErrors={}",
+                            "Drive Counters : PowerOn={}h | UnsafeShutdowns={} | MediaErrors={}",
                             poh, us, me
                         );
                     }
@@ -255,7 +261,12 @@ fn main() -> Result<()> {
                     );
                     println!("Guard Decision : {}", ov.label());
                 }
-                Err(e) => println!("{}", e),
+                Err(e) => {
+                    if let Some(info) = thermal::detect_drive_info(cfg.thermal.drive_index) {
+                        println!("Drive          : {} ({})", info.model, info.bus_type);
+                    }
+                    println!("{}", e);
+                }
             }
         }
 
@@ -300,7 +311,8 @@ fn main() -> Result<()> {
         }
 
         Commands::ThermalDaemon => {
-            let cfg = AppConfig::load_or_create(&cfg_path)?;
+            let mut cfg = AppConfig::load_or_create(&cfg_path)?;
+            let cfg_watch = cfg_path.clone();
             rt.block_on(async move {
                 info!(
                     "Starting CloudStream Thermal Telemetry Daemon -> {}",
@@ -313,9 +325,28 @@ fn main() -> Result<()> {
                     sh.store(true, Ordering::Relaxed);
                 });
 
+                let mut last_cfg_mtime = std::fs::metadata(&cfg_watch)
+                    .and_then(|m| m.modified())
+                    .ok();
                 let interval = std::time::Duration::from_secs(5);
                 while !shutdown.load(Ordering::Relaxed) {
-                    match thermal::read_direct_thermal(cfg.thermal.drive_index) {
+                    let cur_mtime = std::fs::metadata(&cfg_watch)
+                        .and_then(|m| m.modified())
+                        .ok();
+                    if cur_mtime.is_some() && cur_mtime != last_cfg_mtime {
+                        if let Ok(reloaded) = AppConfig::load_or_create(&cfg_watch) {
+                            cfg = reloaded;
+                            last_cfg_mtime = cur_mtime;
+                            info!(
+                                "Reloaded thermal config: drive_index={} monitor_method={:?}",
+                                cfg.thermal.drive_index, cfg.thermal.monitor_method
+                            );
+                        }
+                    }
+                    match thermal::read_direct_thermal(
+                        cfg.thermal.drive_index,
+                        cfg.thermal.monitor_method,
+                    ) {
                         Ok(reading) => {
                             if let Err(e) = thermal::write_shared_telemetry(
                                 &cfg.thermal.shared_telemetry_path,
@@ -340,6 +371,7 @@ fn main() -> Result<()> {
             println!("Sync Mode      : {:?}", cfg.smart_sync.mode);
             println!("Performance    : {}", cfg.performance.profile.label());
             println!("Thermal Guard  : {}", cfg.thermal.policy.label());
+            println!("Monitor Method : {}", cfg.thermal.monitor_method.label());
             println!(
                 "Telemetry Rec  : {}",
                 if cfg.thermal.record_telemetry_history {

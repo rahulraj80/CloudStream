@@ -175,7 +175,7 @@ CloudStream separates **how fast you want to sync** from **thermal protection**:
 
 #### Cross-SSD & Cross-OS Compatibility
 Different SSD brands expose temperatures differently (for example, Samsung NVMe drives expose NAND on Sensor 1 and a hotter Controller ASIC on Sensor 2, while other NVMe or SATA drives expose only a single composite sensor). CloudStream adapts automatically:
-- **Windows:** 3-stage fallback — (1) NVMe SMART Log Page `0x02` (all 8 standard sensors + peak + factory `WCTEMP`/`CCTEMP`), (2) protocol-agnostic `StorageDeviceTemperatureProperty` (`PropertyId 54` for SATA/SAS/NVMe/USB-UASP) + `IOCTL_DISK_PERFORMANCE`, (3) shared telemetry JSON from the optional elevated `cloudstream thermal-daemon`.
+- **Windows:** Automatic drive bus-type detection via `StorageDeviceProperty (0)` chooses the optimal probe order across (1) NVMe SMART Log Page `0x02` (all 8 standard sensors + peak + factory `WCTEMP`/`CCTEMP`), (2) ATA/SATA SMART (`SMART_RCV_DRIVE_DATA 0x0007C088` — temp attrs `194`/`190`, Micron/Samsung wear attrs `202`/`231`, power-on hours, unsafe shutdowns, media errors), and (3) `StorageDeviceTemperatureProperty` (`PropertyId 54` for SAS/USB-UASP/generic) — all paired with `IOCTL_DISK_PERFORMANCE` byte counters and selectable via `monitor_method` (`auto | nvme_smart | ata_smart | windows_storage_temp`) or in **Settings → SSD Monitor**, with shared telemetry JSON from the optional elevated `cloudstream thermal-daemon`.
 - **Linux:** Rootless `/sys/class/hwmon/` (`nvme` / `drivetemp`) for all drive sensors + `/proc/diskstats` for zero-I/O Read/Write MB/s — **no root daemon needed**.
 - **macOS:** Optional `smartctl` JSON probe with graceful standby when unavailable.
 
@@ -280,6 +280,7 @@ profile = 'normal'          # quiet | normal | full_speed
 enabled = true
 policy = 'balanced'         # conservative | balanced | relaxed | off
 drive_index = 0
+monitor_method = 'auto'     # auto | nvme_smart | ata_smart | windows_storage_temp
 max_composite_temp_c = 62
 poll_interval_secs = 15
 record_telemetry_history = false   # opt-in live chart recording (OFF by default)

@@ -97,6 +97,45 @@ impl ThermalPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ThermalMonitorMethod {
+    /// Detect drive bus type (NVMe / SATA / ATA / USB / SAS) and pick the best probe order automatically
+    Auto,
+    /// Force NVMe SMART Log Page 0x02
+    NvmeSmart,
+    /// Force Windows StorageDeviceTemperatureProperty (PropertyId 54)
+    WindowsStorageTemp,
+    /// Force ATA/SATA SMART (SMART_RCV_DRIVE_DATA 0x0007C088)
+    AtaSmart,
+}
+
+impl Default for ThermalMonitorMethod {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl ThermalMonitorMethod {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Auto,
+            Self::NvmeSmart,
+            Self::WindowsStorageTemp,
+            Self::AtaSmart,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Detect Drive Type)",
+            Self::NvmeSmart => "NVMe SMART (Log 0x02)",
+            Self::WindowsStorageTemp => "Windows Storage Temp (Prop 54)",
+            Self::AtaSmart => "ATA / SATA SMART",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
     Dark,
     Light,
@@ -285,6 +324,9 @@ pub struct ThermalConfig {
     pub policy: ThermalPolicy,
     /// Physical drive number (0 = PhysicalDrive0)
     pub drive_index: u32,
+    /// Drive monitoring strategy: auto-detect bus type or force a specific probe
+    #[serde(default)]
+    pub monitor_method: ThermalMonitorMethod,
     /// Max allowed composite/NAND temperature (°C) before pausing sync
     pub max_composite_temp_c: i32,
     /// Poll interval in seconds
@@ -611,6 +653,7 @@ impl AppConfig {
                 enabled: true,
                 policy: ThermalPolicy::Balanced,
                 drive_index: 0,
+                monitor_method: ThermalMonitorMethod::Auto,
                 max_composite_temp_c: 62,
                 poll_interval_secs: 15,
                 shared_telemetry_path: default_shared_thermal_path(),

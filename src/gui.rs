@@ -1,6 +1,7 @@
 use crate::config::{
     app_local_data_dir, sanitize_segment, AppConfig, BisyncTier, FolderMappingMode,
-    PerformanceProfile, RemoteProfile, SmartSyncConfig, SyncMode, ThemePreference, ThermalPolicy,
+    PerformanceProfile, RemoteProfile, SmartSyncConfig, SyncMode, ThemePreference,
+    ThermalMonitorMethod, ThermalPolicy,
 };
 use crate::ipc::{IpcClient, UiAction, UiSnapshot};
 use crate::scheduler::RuntimeState;
@@ -434,6 +435,8 @@ fn build_demo_snapshot() -> UiSnapshot {
     st.latest_thermal = Some(SsdThermalReading {
         source: "nvme_smart".into(),
         timestamp_utc: Utc::now(),
+        drive_model: Some("Demo NVMe SSD".into()),
+        drive_bus: Some("NVMe".into()),
         composite_temp_c: 36,
         sensors_c: vec![36, 48],
         peak_temp_c: 48,
@@ -1425,6 +1428,20 @@ impl CloudStreamGui {
                             .fill(bar_col)
                             .text(format!("{}°C / {}°C factory warning limit", r.peak_temp_c, max_t as i32)),
                     );
+                    if r.drive_model.is_some() || r.drive_bus.is_some() {
+                        ui.add_space(4.0);
+                        let drive_lbl = match (&r.drive_model, &r.drive_bus) {
+                            (Some(m), Some(b)) => format!("{} ({})", m, b),
+                            (Some(m), None) => m.clone(),
+                            (None, Some(b)) => b.clone(),
+                            (None, None) => String::new(),
+                        };
+                        ui.label(
+                            RichText::new(format!("Drive: {}  •  Source: {}", drive_lbl, r.source))
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    }
                 } else {
                     ui.label(
                         RichText::new("Live SSD temperatures & wear metrics require the optional one-click sensor helper.")
@@ -5507,6 +5524,39 @@ impl CloudStreamGui {
                             if ui.add(egui::DragValue::new(&mut self.settings_draft.thermal.poll_interval_secs).range(3..=120).suffix("s")).changed() {
                                 self.settings_dirty = true;
                             }
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("SSD Monitor").size(12.0).color(p.text_muted));
+                        ui.vertical(|ui| {
+                            egui::ComboBox::from_id_salt("ssd_monitor_method")
+                                .selected_text(self.settings_draft.thermal.monitor_method.label())
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for &m in ThermalMonitorMethod::all() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings_draft.thermal.monitor_method,
+                                                m,
+                                                m.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.settings_dirty = true;
+                                        }
+                                    }
+                                });
+                            let detected_hint = self
+                                .snap
+                                .state
+                                .latest_thermal
+                                .as_ref()
+                                .and_then(|r| match (&r.drive_model, &r.drive_bus) {
+                                    (Some(m), Some(b)) => Some(format!("Detected: {} ({}) • {}", m, b, r.source)),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "Auto detects NVMe / SATA / ATA / USB".into());
+                            ui.label(RichText::new(detected_hint).size(10.5).color(p.text_muted));
                         });
                         ui.end_row();
                     });
