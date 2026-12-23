@@ -2114,14 +2114,155 @@ fn run_cancellable_rclone(
     })
 }
 
+fn rclone_remote_clean(remote_name: &str) -> &str {
+    remote_name.trim_end_matches(':')
+}
+
+/// Queries Microsoft Graph `/v1.0/me/drive` using the remote's saved access token to identify
+/// the true primary OneDrive ID (avoiding phantom `b!...` containers in `/me/drives`).
+/// Falls back to the remote's configured `drive_id` if the Graph call fails.
+pub fn detect_onedrive_primary_drive_id(
+    bin: &str,
+    config_path: &str,
+    remote_name: &str,
+) -> Option<String> {
+    let clean = rclone_remote_clean(remote_name);
+    let out = new_rclone_cmd(bin, config_path)
+        .args(["config", "dump"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dump: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let entry = dump.get(clean)?;
+    let fallback_id = entry
+        .get("drive_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let access_token = entry
+        .get("token")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|j| {
+            j.get("access_token")
+                .and_then(|t| t.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    if let Some(tok) = access_token {
+        if let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .user_agent(format!("CloudStream/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            if let Ok(resp) = client
+                .get("https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType,name")
+                .bearer_auth(&tok)
+                .send()
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>() {
+                        if let Some(id) = v
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fallback_id
+}
+
+/// Reorders OneDrive `config_driveid` choices so the real primary drive appears first and is
+/// pre-selected, avoiding broken phantom `b!...` personal containers (`ObjectHandle is Invalid`).
+pub fn enrich_onedrive_drive_choices(opt: &mut RcloneOption, primary_drive_id: Option<&str>) {
+    if opt.name != "config_driveid" {
+        return;
+    }
+    let Some(ref mut examples) = opt.examples else {
+        return;
+    };
+    if examples.is_empty() {
+        return;
+    }
+
+    let is_phantom = |v: &str| v.len() >= 2 && v.as_bytes()[0].eq_ignore_ascii_case(&b'b') && v.as_bytes()[1] == b'!';
+
+    let best_idx = primary_drive_id
+        .and_then(|pid| {
+            let trimmed = pid.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                examples.iter().position(|e| e.value.eq_ignore_ascii_case(trimmed))
+            }
+        })
+        .or_else(|| {
+            examples.iter().position(|e| {
+                !is_phantom(&e.value) && e.help.to_ascii_lowercase().contains("personal")
+            })
+        })
+        .or_else(|| examples.iter().position(|e| !is_phantom(&e.value)))
+        .unwrap_or(0);
+
+    if best_idx > 0 {
+        let best = examples.remove(best_idx);
+        examples.insert(0, best);
+    }
+
+    const REC_TAG: &str = " (Recommended — Primary OneDrive)";
+    if !examples[0].help.contains("Recommended") {
+        examples[0].help.push_str(REC_TAG);
+    }
+    opt.default = Some(serde_json::Value::String(examples[0].value.clone()));
+
+    const NOTE: &str = "Note: Some personal OneDrive accounts list an internal 'b!...' container first that fails with 'ObjectHandle is Invalid'. The pre-selected primary drive is recommended.";
+    if !opt.help.contains("ObjectHandle is Invalid") {
+        if !opt.help.trim().is_empty() {
+            opt.help.push_str("\n\n");
+        }
+        opt.help.push_str(NOTE);
+    }
+}
+
+fn enrich_wizard_prompt(
+    bin: &str,
+    config_path: &str,
+    remote_name: &str,
+    prompt: &mut WizardPrompt,
+) {
+    let needs_drive_id = prompt
+        .option
+        .as_ref()
+        .map(|o| o.name == "config_driveid")
+        .unwrap_or(false);
+    if !needs_drive_id {
+        return;
+    }
+    let primary_id = detect_onedrive_primary_drive_id(bin, config_path, remote_name);
+    if let Some(ref mut opt) = prompt.option {
+        enrich_onedrive_drive_choices(opt, primary_id.as_deref());
+    }
+}
+
 fn finish_or_prompt_wizard(
     bin: &str,
     config_path: &str,
     remote_name: &str,
-    is_reconnect: bool,
     mut prompt: WizardPrompt,
     cancel_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<WizardPrompt> {
+    let clean_name = rclone_remote_clean(remote_name);
     for _ in 0..6 {
         if prompt.state.trim().is_empty()
             || prompt.option.is_some()
@@ -2130,34 +2271,23 @@ fn finish_or_prompt_wizard(
             break;
         }
         let mut cmd = Command::new(bin);
-        cmd.args(["--config", config_path, "config"]);
-        if is_reconnect {
-            let remote_spec = format!("{}:", remote_name.trim_end_matches(':'));
-            cmd.args([
-                "reconnect",
-                &remote_spec,
-                "--continue",
-                "--state",
-                &prompt.state,
-                "--result",
-                "",
-                "--non-interactive",
-            ]);
-        } else {
-            cmd.args([
-                "update",
-                remote_name,
-                "--continue",
-                "--state",
-                &prompt.state,
-                "--result",
-                "",
-                "--non-interactive",
-            ]);
-        }
+        cmd.args([
+            "--config",
+            config_path,
+            "config",
+            "update",
+            clean_name,
+            "--continue",
+            "--state",
+            &prompt.state,
+            "--result",
+            "",
+            "--non-interactive",
+        ]);
         let out = run_cancellable_rclone(cmd, cancel_pid)?;
         prompt = parse_wizard_output(out)?;
     }
+    enrich_wizard_prompt(bin, config_path, clean_name, &mut prompt);
     Ok(prompt)
 }
 
@@ -2240,10 +2370,11 @@ pub fn wizard_start_create(
     cmd.arg("--non-interactive");
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
     let prompt = parse_wizard_output(out)?;
-    finish_or_prompt_wizard(bin, config_path, remote_name, false, prompt, cancel_pid)
+    finish_or_prompt_wizard(bin, config_path, remote_name, prompt, cancel_pid)
 }
 
-/// Starts browser re-authentication for an existing remote using `--non-interactive`.
+/// Starts browser re-authentication for an existing remote using `rclone config update --non-interactive`
+/// (note: `rclone config reconnect` does not support `--non-interactive` or `--continue`).
 pub fn wizard_start_reconnect(
     bin: &str,
     config_path: &str,
@@ -2251,19 +2382,20 @@ pub fn wizard_start_reconnect(
     cancel_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<WizardPrompt> {
     ensure_rclone_conf(config_path);
-    let remote_spec = format!("{}:", remote_name.trim_end_matches(':'));
+    let clean_name = rclone_remote_clean(remote_name);
     let mut cmd = Command::new(bin);
     cmd.args([
         "--config",
         config_path,
         "config",
-        "reconnect",
-        &remote_spec,
+        "update",
+        clean_name,
+        "config_refresh_token=true",
         "--non-interactive",
     ]);
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
     let prompt = parse_wizard_output(out)?;
-    finish_or_prompt_wizard(bin, config_path, remote_name, true, prompt, cancel_pid)
+    finish_or_prompt_wizard(bin, config_path, clean_name, prompt, cancel_pid)
 }
 
 /// Advances either a `create` or `reconnect` wizard step with the user's answer.
@@ -2271,41 +2403,30 @@ pub fn wizard_continue(
     bin: &str,
     config_path: &str,
     remote_name: &str,
-    is_reconnect: bool,
+    _is_reconnect: bool,
     state_token: &str,
     result_value: &str,
     cancel_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<WizardPrompt> {
     ensure_rclone_conf(config_path);
+    let clean_name = rclone_remote_clean(remote_name);
     let mut cmd = Command::new(bin);
-    cmd.args(["--config", config_path, "config"]);
-    if is_reconnect {
-        let remote_spec = format!("{}:", remote_name.trim_end_matches(':'));
-        cmd.args([
-            "reconnect",
-            &remote_spec,
-            "--continue",
-            "--state",
-            state_token,
-            "--result",
-            result_value,
-            "--non-interactive",
-        ]);
-    } else {
-        cmd.args([
-            "update",
-            remote_name,
-            "--continue",
-            "--state",
-            state_token,
-            "--result",
-            result_value,
-            "--non-interactive",
-        ]);
-    }
+    cmd.args([
+        "--config",
+        config_path,
+        "config",
+        "update",
+        clean_name,
+        "--continue",
+        "--state",
+        state_token,
+        "--result",
+        result_value,
+        "--non-interactive",
+    ]);
     let out = run_cancellable_rclone(cmd, cancel_pid)?;
     let prompt = parse_wizard_output(out)?;
-    finish_or_prompt_wizard(bin, config_path, remote_name, is_reconnect, prompt, cancel_pid)
+    finish_or_prompt_wizard(bin, config_path, clean_name, prompt, cancel_pid)
 }
 
 #[cfg(test)]
@@ -2403,5 +2524,66 @@ mod tests {
         assert!(backend_supports_fast_list("s3"));
         assert!(!backend_supports_fast_list("onedrive"));
         assert!(!backend_supports_fast_list("sftp"));
+    }
+
+    #[test]
+    fn enrich_onedrive_drive_choices_prefers_graph_primary_over_phantom_b_container() {
+        let mut opt = RcloneOption {
+            name: "config_driveid".into(),
+            help: "Select drive you want to use".into(),
+            default: Some(serde_json::Value::String("".into())),
+            examples: Some(vec![
+                RcloneOptionExample {
+                    value: "b!eRlgVFRodUiZXPi3Yp0QfobK".into(),
+                    help: "C022FB8E-9907-45F9-BF47-A403283F090E (personal)".into(),
+                },
+                RcloneOptionExample {
+                    value: "2DFB44298D75330E".into(),
+                    help: "OneDrive (personal)".into(),
+                },
+            ]),
+            required: false,
+            is_password: false,
+            advanced: false,
+            opt_type: "string".into(),
+            exclusive: true,
+        };
+        enrich_onedrive_drive_choices(&mut opt, Some("2dfb44298d75330e"));
+        assert_eq!(opt.default_as_string(), "2DFB44298D75330E");
+        let exs = opt.examples.as_ref().unwrap();
+        assert_eq!(exs[0].value, "2DFB44298D75330E");
+        assert!(exs[0].help.contains("Recommended"));
+        assert!(opt.help.contains("ObjectHandle is Invalid"));
+    }
+
+    #[test]
+    fn enrich_onedrive_drive_choices_falls_back_to_non_b_personal_drive() {
+        let mut opt = RcloneOption {
+            name: "config_driveid".into(),
+            help: "Select drive you want to use".into(),
+            default: None,
+            examples: Some(vec![
+                RcloneOptionExample {
+                    value: "b!phantomContainer".into(),
+                    help: "Internal (personal)".into(),
+                },
+                RcloneOptionExample {
+                    value: "99AABBCCDDEE".into(),
+                    help: "SharePoint (documentLibrary)".into(),
+                },
+                RcloneOptionExample {
+                    value: "2DFB44298D75330E".into(),
+                    help: "OneDrive (personal)".into(),
+                },
+            ]),
+            required: false,
+            is_password: false,
+            advanced: false,
+            opt_type: "string".into(),
+            exclusive: true,
+        };
+        enrich_onedrive_drive_choices(&mut opt, None);
+        assert_eq!(opt.default_as_string(), "2DFB44298D75330E");
+        assert_eq!(opt.examples.as_ref().unwrap()[0].value, "2DFB44298D75330E");
     }
 }

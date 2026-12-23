@@ -751,6 +751,17 @@ fn main() -> Result<()> {
             let rt_handle = rt.handle().clone();
 
             let engines = Arc::new(Mutex::new({
+                let cleaned_locks = rclone_backend::cleanup_stale_bisync_locks();
+                if cleaned_locks > 0 {
+                    let msg = format!(
+                        "Cleaned {} stale bisync lock file(s) from prior session.",
+                        cleaned_locks
+                    );
+                    info!("{}", msg);
+                    if let Ok(mut st) = bg_state.lock() {
+                        st.push_log(msg);
+                    }
+                }
                 let mut watched_roots = Vec::new();
                 let mut watcher_sh = Vec::new();
                 let (b, m, c) = rt.block_on(boot_engines(

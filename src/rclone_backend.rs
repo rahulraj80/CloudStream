@@ -567,3 +567,69 @@ impl Drop for RcloneBackend {
         self.stop();
     }
 }
+
+/// Recursively removes stale `rclone bisync` lock files (`*.lck`) left behind after an abrupt stop.
+pub fn cleanup_stale_bisync_locks_in(root: &Path) -> usize {
+    if !root.exists() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            removed += cleanup_stale_bisync_locks_in(&p);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lck"))
+            .unwrap_or(false)
+        {
+            if fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Removes stale `*.lck` files under `%LOCALAPPDATA%\CloudStream\bisync_work` at daemon startup.
+pub fn cleanup_stale_bisync_locks() -> usize {
+    let root = crate::config::app_local_data_dir().join("bisync_work");
+    cleanup_stale_bisync_locks_in(&root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_stale_bisync_locks_removes_only_lck_files() {
+        let base = std::env::temp_dir().join(format!(
+            "cloudstream_lck_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let sub = base.join("OneDrive_test");
+        fs::create_dir_all(&sub).unwrap();
+        let lck1 = base.join("root.lck");
+        let lck2 = sub.join("folder.LCK");
+        let lst = sub.join("folder.path1.lst");
+        let init = sub.join("folder.initialized");
+        fs::write(&lck1, "pid").unwrap();
+        fs::write(&lck2, "pid").unwrap();
+        fs::write(&lst, "data").unwrap();
+        fs::write(&init, "ok").unwrap();
+
+        let removed = cleanup_stale_bisync_locks_in(&base);
+        assert_eq!(removed, 2);
+        assert!(!lck1.exists());
+        assert!(!lck2.exists());
+        assert!(lst.exists());
+        assert!(init.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
